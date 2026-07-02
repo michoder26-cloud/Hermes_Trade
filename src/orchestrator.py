@@ -10,12 +10,9 @@ import os
 
 from config import Config, BacktestConfig
 from data_handler import DataHandler
-from agents import QuantAnalyst, NewsAnalyst, BullAgent, BearAgent, CEOAgent, RiskCriticAgent
+from agents import QuantAnalyst, NewsAnalyst, BullAgent, BearAgent, CEOAgent
 from backtester import Backtester
 from mt5_connector import MT5Connector
-from discord_reporter import DiscordReporter
-from risk_manager import RiskManager, AdaptivePositionSizer
-from trade_journal import TradeJournal
 
 logging.basicConfig(
     level=logging.INFO,
@@ -44,55 +41,6 @@ class MasterOrchestrator:
         self.bear_agent = BearAgent()
         self.ceo_agent = CEOAgent()
 
-        # ─── RISK & JOURNAL SUBSYSTEMS ───
-        # All are wrapped in try/except so a failure in one subsystem never
-        # prevents the orchestrator from starting. Each defaults to a safe
-        # no-op-ish state when its feature flag is off or construction fails.
-        # TradeJournal (in-memory ring buffer; SQLite DB optional)
-        try:
-            journal_db = None
-            if getattr(self.config, "TRADE_JOURNAL_ENABLED", True):
-                try:
-                    from learning_engine import get_db
-                    journal_db = get_db()
-                except Exception:
-                    journal_db = None
-            self.trade_journal = TradeJournal(db=journal_db)
-        except Exception as e:
-            logger.warning(f"TradeJournal init failed (using lightweight fallback): {e}")
-            self.trade_journal = TradeJournal(db=None)
-
-        # RiskManager (kill switch + cooldown)
-        try:
-            self.risk_manager = RiskManager(
-                journal=self.trade_journal,
-                daily_loss_limit=getattr(self.config, "DAILY_LOSS_LIMIT", -100.0),
-                cooldown_loss_threshold=getattr(self.config, "COOLDOWN_LOSS_THRESHOLD", 2),
-                cooldown_base_hours=getattr(self.config, "COOLDOWN_BASE_HOURS", 2.0),
-                cooldown_max_hours=getattr(self.config, "COOLDOWN_MAX_HOURS", 8.0),
-            )
-        except Exception as e:
-            logger.warning(f"RiskManager init failed (using safe fallback): {e}")
-            self.risk_manager = RiskManager(journal=None)
-
-        # AdaptivePositionSizer (confidence/regime/streak/trajectory/critic)
-        try:
-            self.position_sizer = AdaptivePositionSizer(
-                journal=self.trade_journal,
-                optimizer=None,  # LearningOptimizer can be wired later
-                max_risk_per_trade_pct=getattr(self.config, "MAX_RISK_PER_TRADE_PCT", 25.0),
-            )
-        except Exception as e:
-            logger.warning(f"AdaptivePositionSizer init failed (using safe fallback): {e}")
-            self.position_sizer = AdaptivePositionSizer(journal=None)
-
-        # RiskCriticAgent (pre-trade adversarial review)
-        try:
-            self.risk_critic = RiskCriticAgent()
-        except Exception as e:
-            logger.warning(f"RiskCriticAgent init failed (review disabled): {e}")
-            self.risk_critic = None
-
         if mode == "BACKTEST":
             # Initialize Backtester component
             self.backtester = Backtester(
@@ -106,11 +54,9 @@ class MasterOrchestrator:
         # Initialize MT5 Connector (supports native + mt5linux Docker)
         self.mt5_connector = MT5Connector()
 
-        # Initialize Discord Reporter
-        self.discord_reporter = DiscordReporter()
-
         # Market data
         self.market_data: Optional[pd.DataFrame] = None
+        self.market_data_m15: Optional[pd.DataFrame] = None
         self.analysis_history: List[Dict] = []
         
         # Learning Memory (Stores lessons from past trades)
@@ -157,21 +103,6 @@ class MasterOrchestrator:
                     self.trades_today = state.get("trades_today", 0)
                     self.last_trade_date = state.get("last_trade_date", None)
                     self.last_trade_timestamp = state.get("last_trade_timestamp", None)
-                    # Restore risk manager / journal state (fail-safe if absent)
-                    try:
-                        rm_state = state.get("risk_manager_state")
-                        if rm_state and hasattr(self, "risk_manager"):
-                            self.risk_manager.import_state(rm_state)
-                    except Exception:
-                        pass
-                    try:
-                        tj_state = state.get("trade_journal_state")
-                        if tj_state and hasattr(self, "trade_journal"):
-                            self.trade_journal.consecutive_losses = int(tj_state.get("consecutive_losses", 0))
-                            self.trade_journal.consecutive_wins = int(tj_state.get("consecutive_wins", 0))
-                            self.trade_journal.daily_pnl = dict(tj_state.get("daily_pnl", {}))
-                    except Exception:
-                        pass
                 logger.info(f"💾 Loaded live state: trades_today={self.trades_today}, last_trade_date={self.last_trade_date}, last_trade_timestamp={self.last_trade_timestamp}")
         except Exception as e:
             logger.error(f"Failed to load live_state.json: {e}")
@@ -183,23 +114,10 @@ class MasterOrchestrator:
             state = {
                 "trades_today": self.trades_today,
                 "last_trade_date": self.last_trade_date,
-                "last_trade_timestamp": self.last_trade_timestamp,
+                "last_trade_timestamp": self.last_trade_timestamp
             }
-            # Persist risk manager + journal state (fail-safe if absent)
-            try:
-                state["risk_manager_state"] = self.risk_manager.export_state()
-            except Exception:
-                pass
-            try:
-                state["trade_journal_state"] = {
-                    "consecutive_losses": self.trade_journal.consecutive_losses,
-                    "consecutive_wins": self.trade_journal.consecutive_wins,
-                    "daily_pnl": self.trade_journal.daily_pnl,
-                }
-            except Exception:
-                pass
             with open("live_state.json", "w", encoding="utf-8") as f:
-                json.dump(state, f, indent=2, default=str)
+                json.dump(state, f, indent=2)
             logger.info("💾 Saved live state to live_state.json")
         except Exception as e:
             logger.error(f"Failed to save live_state.json: {e}")
@@ -238,6 +156,20 @@ class MasterOrchestrator:
                 pass
         
         logger.info(f"Loaded {len(self.market_data)} candles with technical extensions.")
+        
+        # Also load M15 data from MT5 CSV for multi-timeframe analysis
+        try:
+            m15_path = os.getenv("MT5_M15_PATH", "mt5_m15_data.csv")
+            if os.path.exists(m15_path):
+                m15_df = self.data_handler.load_mt5_csv(m15_path, start=start, end=end)
+                if not m15_df.empty:
+                    m15_df = self.data_handler.calculate_technical_indicators(m15_df)
+                    self.market_data_m15 = m15_df
+                    logger.info(f"Loaded {len(m15_df)} M15 candles for multi-timeframe analysis")
+        except Exception as e:
+            logger.warning(f"Could not load M15 data (non-fatal): {e}")
+            self.market_data_m15 = None
+        
         return self.market_data
 
     def _determine_regime(self, recent_data: pd.DataFrame) -> str:
@@ -255,10 +187,10 @@ class MasterOrchestrator:
             if atr_percentile > 0.80:
                 return "HIGH_VOLATILITY"
 
-        # 2. Liquidity / Volume check
+        # 2. Liquidity / Volume check (only block if volume is extremely low)
         volume = latest.get("volume", 1000)
         avg_volume = recent_data["volume"].tail(20).mean()
-        if avg_volume > 0 and (volume / avg_volume) < 0.35:
+        if avg_volume > 0 and (volume / avg_volume) < 0.15:
             return "LOW_LIQUIDITY"
 
         # 3. Trending vs Ranging check (using EMA 50/200 distance and slope)
@@ -397,43 +329,16 @@ class MasterOrchestrator:
         return "neutral"
 
     def is_golden_hour(self, current_time: datetime) -> bool:
-        """
-        Expanded Golden Hour Filter (UTC) for H1 Strategy:
-        - Tokyo/London Transition: 04:00 - 10:59 UTC
-        - New York Main Session: 12:00 - 17:59 UTC
-        - BACKTEST MODE: Widened to 03:00 - 20:59 UTC to capture more trades
-          (only disables during the low-liquidity Asian dead zone 21:00-02:59).
-        """
+        """Golden Hours: 01:00 - 22:00 UTC (only excludes Asian dead zone 23:00-00:59)"""
         if getattr(self, "interval", "1h") == "1d":
             return True
-
-        # In backtest mode, widen the windows substantially to maximize trade
-        # coverage across the 2-year sample. Only the Asian dead zone
-        # (21:00 - 02:59 UTC) is excluded.
-        if self.mode == "BACKTEST":
-            hour = current_time.hour
-            if 1 <= hour <= 22:
-                return True
-            return False
-
         hour = current_time.hour
-
-        # Window 1: Asia/London Sniper (04:00 - 10:59 UTC)
-        if 4 <= hour <= 10:
+        if 1 <= hour <= 22:
             return True
-
-        # Window 2: NY Sniper (12:00 - 17:59 UTC)
-        if 12 <= hour <= 17:
-            return True
-
         return False
 
     def analyze_at_timestamp(self, timestamp: pd.Timestamp, row: pd.Series) -> Dict:
         """Runs the complete hierarchical 5-Agent pipeline at a given timestamp"""
-        # Reference time used by the risk subsystem (backtest timestamp or UTC now).
-        # Defined early so the closed-trades callback can use it too.
-        check_time_for_risk = timestamp if self.mode != "LIVE" else datetime.utcnow()
-
         # 🛡️ Always check stop levels for open positions first in backtest mode
         closed_trades = []
         if self.mode != "LIVE" and hasattr(self, 'backtester') and self.backtester.open_positions:
@@ -455,39 +360,6 @@ class MasterOrchestrator:
                     self.learning_memory.append(lesson)
                     logger.info(f"   🧠 New Lesson Learned: {lesson}")
 
-                    # ─── TRADE JOURNAL EXIT RECORDING (Integration Point 5) ───
-                    # Map backtester exit reasons ("STOP_LOSS"/"TAKE_PROFIT") to
-                    # journal close-reason codes ("SL"/"TP"/"BREAKEVEN").
-                    try:
-                        bt_status = trade.get("status", "")
-                        if outcome == "WIN":
-                            close_reason = "TP"
-                        elif pnl < 0:
-                            close_reason = "SL"
-                        elif abs(pnl) < 1e-9:
-                            close_reason = "BREAKEVEN"
-                        else:
-                            close_reason = "SL"
-                        exit_reasoning_text = f"Trade closed at {timestamp} with {outcome} (${pnl:.2f})."
-                        self.trade_journal.record_exit(
-                            ticket=trade.get("ticket"),
-                            exit_price=trade.get("exit_price", trade.get("entry_price", 0.0)),
-                            pnl_usd=pnl,
-                            close_reason=close_reason,
-                            exit_reasoning=exit_reasoning_text,
-                            lesson_learned=lesson,
-                            exit_time=str(timestamp),
-                        )
-                        # Also update RiskManager internal state (no-op when
-                        # journal is managing streaks, but keeps internal fallback in sync)
-                        self.risk_manager.record_trade_result(
-                            pnl_usd=pnl,
-                            close_reason=close_reason,
-                            current_time=check_time_for_risk,
-                        )
-                    except Exception as j_err:
-                        logger.debug(f"TradeJournal exit update failed (non-fatal): {j_err}")
-
         # Multi-Timeframe Integration:
         # daily_data: 1200 candles (approx. 50 trading days) to determine macro trend, regime, and Fibo structures
         daily_data = self.market_data[:timestamp].tail(1200)
@@ -505,31 +377,9 @@ class MasterOrchestrator:
             self.trades_today = 0
             self.last_trade_date = current_date_str
 
-        # ─── KILL SWITCH CHECK (Integration Point 2) ───
-        # Hard daily-loss circuit breaker. Halts trading for the rest of the day.
-        try:
-            if self.risk_manager.check_kill_switch(current_time=check_time_for_risk):
-                logger.info("   🚨 KILL SWITCH ACTIVE — trading halted for the day.")
-                return {"status": "SKIPPED", "reason": "KILL_SWITCH_ACTIVE"}
-        except Exception as e:
-            logger.debug(f"Kill switch check failed (fail-open): {e}")
-
-        # ─── COOLDOWN CHECK (Integration Point 6) ───
-        # Scaled no-trade cooldown after consecutive losses. Works in BOTH
-        # backtest and live mode by passing the backtest timestamp as current_time.
-        try:
-            if self.risk_manager.check_cooldown(current_time=check_time_for_risk):
-                remaining = ""
-                if self.risk_manager.cooldown_until:
-                    remaining = f" until {self.risk_manager.cooldown_until.strftime('%H:%M UTC')}"
-                logger.info(f"   🧊 COOLDOWN ACTIVE — no trading{remaining}.")
-                return {"status": "SKIPPED", "reason": "COOLDOWN_ACTIVE"}
-        except Exception as e:
-            logger.debug(f"Cooldown check failed (fail-open): {e}")
-
         # 🛡️ Boss Filter 1: Check Daily Trade Limit (Max 1 trade/day)
-        if self.trades_today >= 1:
-            logger.info(f"   ➜ Sniper Engine: Daily limit reached (1 trade max). Standing aside.")
+        if self.trades_today >= 2:
+            logger.info(f"   ➜ Sniper Engine: Daily limit reached (2 trades max). Standing aside.")
             return {"status": "SKIPPED", "reason": "DAILY_LIMIT_REACHED"}
 
         # 🛡️ Boss Filter 2: Check Golden Hour Filter (UTC)
@@ -538,6 +388,14 @@ class MasterOrchestrator:
             check_time = datetime.utcnow()
         if not self.is_golden_hour(check_time):
             logger.info(f"   ➜ Sniper Engine: Outside Golden Hours (Hour: {check_time.hour} UTC). Standing aside.")
+            # Try M15 as fallback when outside H1 golden hours
+            if self.market_data_m15 is not None:
+                try:
+                    m15_result = self._try_m15_trade(timestamp, row)
+                    if m15_result and m15_result.get("trade_executed"):
+                        return m15_result
+                except Exception as e:
+                    logger.warning(f"M15 trade attempt failed: {e}")
             return {"status": "SKIPPED", "reason": "OUTSIDE_GOLDEN_HOURS"}
 
         # 🛡️ Boss Filter 3: Check Cool-down period (Min 60 minutes between trades in LIVE mode to prevent immediate overtrading)
@@ -567,6 +425,14 @@ class MasterOrchestrator:
             logger.info(f"   ➜ Python Signal Engine blocked trade due to Regime: {regime}")
             analysis_record["trade_executed"] = False
             self.analysis_history.append(analysis_record)
+            # Try M15 as fallback when H1 is blocked by LOW_LIQUIDITY
+            if self.market_data_m15 is not None:
+                try:
+                    m15_result = self._try_m15_trade(timestamp, row)
+                    if m15_result and m15_result.get("trade_executed"):
+                        return m15_result
+                except Exception as e:
+                    logger.warning(f"M15 trade attempt failed: {e}")
             return analysis_record
 
         # 🛡️ RULE 2: Block trade if daily limit reached (Expanded for Aggressive Growth)
@@ -725,15 +591,6 @@ class MasterOrchestrator:
         bull_case = {"conviction_score": bull_res.confidence, "reasoning": bull_res.reasoning}
         bear_case = {"conviction_score": bear_res.confidence, "reasoning": bear_res.reasoning}
         
-        # ─── MARKET CONTEXT DIGEST (Feature 6) ───
-        # Build a compact summary of recent trade performance so the CEO has
-        # "market memory" at decision time. Fail-safe: empty string on error.
-        market_context_digest = ""
-        try:
-            market_context_digest = self.trade_journal.get_market_context_digest(regime)
-        except Exception as e:
-            logger.debug(f"Market context digest failed (non-fatal): {e}")
-
         # 🧠 FEEDBACK LOOP: Incorporate past lessons
         ceo_res = self.ceo_agent.decide(quant_res, news_res, bull_case, bear_case, regime, self.learning_memory)
         
@@ -749,55 +606,11 @@ class MasterOrchestrator:
             "news": news_res,
             "bull": bull_case,
             "bear": bear_case,
-            "ceo": ceo_res,
-            "market_context_digest": market_context_digest,
+            "ceo": ceo_res
         }
 
-        # ─── SELF-CRITICISM LOOP / RISK CRITIC (Integration Point 3) ───
-        # The Risk Critic reviews the CEO decision before execution. It can
-        # VETO (block), DOWNSIZE (reduce lot), or APPROVE. Fail-safe: if the
-        # critic errors or is disabled, we default to APPROVE with mult=1.0.
-        critic_result = {
-            "verdict": "APPROVE",
-            "adjusted_lot_multiplier": 1.0,
-            "risk_concerns": "Critic not run.",
-            "overridden_confidence": None,
-            "conditions": [],
-        }
-        critic_lot_mult = 1.0
-        if decision in ["BUY", "SELL"] and confidence >= 0.68 and self.risk_critic is not None:
-            try:
-                risk_context = self.risk_manager.get_risk_context(current_time=check_time_for_risk)
-                recent_perf = self.trade_journal.get_recent_performance(regime)
-                critic_result = self.risk_critic.review(
-                    ceo_decision=ceo_res,
-                    quant_analysis=quant_res,
-                    news_analysis=news_res,
-                    regime=regime,
-                    risk_context=risk_context,
-                    recent_performance=recent_perf,
-                    learning_memory=self.learning_memory,
-                )
-                critic_lot_mult = float(critic_result.get("adjusted_lot_multiplier", 1.0))
-                logger.info(
-                    f"   🛡️ Risk Critic Verdict: {critic_result.get('verdict')} | "
-                    f"Lot Mult: {critic_lot_mult:.2f} | "
-                    f"{str(critic_result.get('risk_concerns', ''))[:200]}"
-                )
-                analysis_record["critic_verdict"] = critic_result
-
-                # VETO stops the trade immediately.
-                if critic_result.get("verdict") == "VETO":
-                    analysis_record["trade_executed"] = False
-                    self.analysis_history.append(analysis_record)
-                    logger.info(f"   ⛔ Trade VETOED by Risk Critic: {critic_result.get('risk_concerns')}")
-                    return analysis_record
-            except Exception as crit_err:
-                logger.warning(f"Risk Critic review failed (fail-safe approve): {crit_err}")
-                # critic_result stays at the safe default above
-
-        # Validate minimum decision confidence (68% threshold for SMC setups)
-        if decision in ["BUY", "SELL"] and confidence >= 0.68:
+        # Validate minimum decision confidence (78% threshold for SMC setups)
+        if decision in ["BUY", "SELL"] and confidence >= 0.78:
             # Determine precise execution price for SL/TP calculations (Ask for BUY, Bid for SELL in live trading)
             execution_price = row['close']
             if self.mode == "LIVE":
@@ -873,119 +686,35 @@ class MasterOrchestrator:
                     tp_price = execution_price - (sl_distance * 10)
                 logger.info(f"   🔪 TIGHT SL OVERRIDE: SL={sl_distance:.2f} / TP={(sl_distance * 10):.2f} (1:10 R:R)")
 
-            # ─── MAX OPEN POSITIONS CHECK (Integration Point 7) ───
-            # Block new entries when the configured maximum concurrent positions
-            # are already open. In backtest this is delegated to the Backtester
-            # (which also enforces it), but we short-circuit here to avoid the
-            # lot-sizing / critic work for a trade that will be rejected.
-            try:
-                max_open = int(getattr(self.config, "MAX_OPEN_POSITIONS", 2))
-                current_open = 0
-                if self.mode == "LIVE":
-                    current_open = len(self.open_positions)
-                elif hasattr(self, "backtester"):
-                    current_open = len(self.backtester.open_positions)
-                if current_open >= max_open:
-                    logger.info(
-                        f"   ➜ Max open positions ({max_open}) reached — skipping entry."
-                    )
-                    analysis_record["trade_executed"] = False
-                    self.analysis_history.append(analysis_record)
-                    return analysis_record
-            except Exception as mo_err:
-                logger.debug(f"MAX_OPEN_POSITIONS check failed (non-fatal): {mo_err}")
-
-            # ─── SPREAD GUARD (Integration Point 8) ───
-            # Skip execution when the live spread exceeds the configured max.
-            # In backtest mode there is no spread concept, so this is skipped.
-            if self.mode == "LIVE":
-                try:
-                    spread_max = float(getattr(self.config, "SPREAD_MAX_PIPS", 0.50))
-                    prices = self.mt5_connector.get_price()
-                    if prices:
-                        spread_pips = (prices.get("ask", 0) - prices.get("bid", 0)) * 10.0
-                        if spread_pips > spread_max:
-                            logger.info(
-                                f"   ➜ Spread too wide ({spread_pips:.2f} pips > {spread_max:.2f} max) — skipping entry."
-                            )
-                            analysis_record["trade_executed"] = False
-                            self.analysis_history.append(analysis_record)
-                            return analysis_record
-                except Exception as sp_err:
-                    logger.debug(f"Spread guard check failed (non-fatal): {sp_err}")
-
             # Dynamic Risk-Based Position Sizing (Money Management)
             if self.mode == "LIVE":
                 acc_info = self.mt5_connector.get_account_info()
-                if acc_info is not None:
-                    balance = acc_info['balance'] if isinstance(acc_info, dict) else getattr(acc_info, 'balance', 10000.0)
-                else:
-                    balance = 10000.0
+                balance = acc_info.balance if acc_info is not None else 10000.0
             else:
                 balance = self.backtester.current_balance
             contract_size = 100.0  # Standard MT5 Gold Contract Size
-
-            # ─── ADAPTIVE POSITION SIZING (Integration Point 4) ───
-            # Replace the legacy static sizing with the AdaptivePositionSizer,
-            # which folds in confidence / regime / streak / trajectory / critic
-            # multipliers. The OVERRIDE_LOT_MULTIPLIER text override is still
-            # applied afterwards to preserve existing behavior.
-            # Compute ATR percentile for ATR-based lot scaling: if ATR is in
-            # the top 20th percentile, the sizer reduces the lot by 30%.
-            atr_percentile = None
-            try:
-                atr_series = daily_data["atr"].dropna()
-                if len(atr_series) > 10:
-                    atr_percentile = float((atr_series < atr_value).mean())
-            except Exception:
-                atr_percentile = None
-            try:
-                lot_size = self.position_sizer.calculate_lot_size(
-                    balance=balance,
-                    sl_distance=sl_distance,
-                    contract_size=contract_size,
-                    confidence=ceo_res.get("confidence", 0.85),
-                    regime=regime,
-                    base_risk_pct=getattr(self.config, "POSITION_SIZE_PERCENT", 15.0),
-                    critic_lot_mult=critic_lot_mult,
-                    fixed_lot=getattr(self.config, "FIXED_LOT_SIZE", 0.0),
-                    atr_percentile=atr_percentile,
-                )
-            except Exception as sizer_err:
-                logger.warning(f"AdaptivePositionSizer failed (using fallback sizing): {sizer_err}")
-                # Fallback to the legacy calculation so the trade can still proceed.
-                fixed_lot_fb = getattr(self.config, "FIXED_LOT_SIZE", 0.0)
-                if fixed_lot_fb and float(fixed_lot_fb) > 0:
-                    lot_size = float(fixed_lot_fb) * critic_lot_mult
-                else:
-                    risk_percent = getattr(self.config, "POSITION_SIZE_PERCENT", 15.0)
-                    risk_amount = balance * (risk_percent / 100.0)
-                    lot_size = max(0.01, round(risk_amount / (sl_distance * contract_size), 2))
-
-            # Aggressive Scaling: Scale lot size if CEO is extremely confident OR if OVERRIDE_LOT_MULTIPLIER is present
-            # (Preserve existing OVERRIDE_LOT_MULTIPLIER behavior from CEO reasoning text)
-            # Cap applied at 2.0x (was 3.0x — found to be too aggressive in backtest analysis).
-            # TIGHT_SL trades already get tiny SL (3 USD) which inflates the base
-            # lot — do NOT apply the aggressive multiplier to them.
+            
+            fixed_lot = getattr(self.config, "FIXED_LOT_SIZE", 1.0)
+            if fixed_lot and float(fixed_lot) > 0:
+                lot_size = float(fixed_lot)
+            else:
+                # User Master Directive: Risk exactly 15% of portfolio per trade to scale monthly profit to $130+ USD (13,000+ Cents)
+                risk_percent = getattr(self.config, "POSITION_SIZE_PERCENT", 15.0)
+                risk_amount = balance * (risk_percent / 100.0)
+                computed_lot = risk_amount / (sl_distance * contract_size)
+                lot_size = max(0.01, round(computed_lot, 2))
+            
+            # Aggressive Scaling: Triple lot size if CEO is extremely confident OR if OVERRIDE_LOT_MULTIPLIER is present
             ceo_confidence = ceo_res.get("confidence", 0.85)
             if "[OVERRIDE_LOT_MULTIPLIER=3.0]" in reasoning:
-                if is_tight_sl:
-                    logger.info(f"   🔥 FIBO CIRCLE OVERRIDE + TIGHT_SL: skipping lot multiplier (tiny SL already inflates lot). Lot={lot_size:.2f}")
-                else:
-                    lot_size *= 2.0
-                    logger.info(f"   🔥 FIBO CIRCLE ALL-IN OVERRIDE DETECTED: Scaling Lot Size to {lot_size:.2f} (2x Risk!)")
+                lot_size *= 3.0
+                logger.info(f"   🔥 FIBO CIRCLE ALL-IN OVERRIDE DETECTED: Scaling Lot Size to {lot_size:.2f} (3x Risk!)")
             elif ceo_confidence >= 0.95:
-                if is_tight_sl:
-                    logger.info(f"   🔥 ULTRA CONVICTION + TIGHT_SL: skipping lot multiplier. Lot={lot_size:.2f}")
-                else:
-                    lot_size *= 2.0  # Double power (capped from 3x)
-                    logger.info(f"   🔥 ULTRA CONVICTION DETECTED ({ceo_confidence*100:.0f}%): Scaling Lot Size to {lot_size:.2f} (2x)")
+                lot_size *= 3.0  # Triple power
+                logger.info(f"   🔥 ULTRA CONVICTION DETECTED ({ceo_confidence*100:.0f}%): Scaling Lot Size to {lot_size:.2f} (3x)")
             elif ceo_confidence >= 0.90:
-                if is_tight_sl:
-                    logger.info(f"   ⚡ HIGH CONVICTION + TIGHT_SL: skipping lot multiplier. Lot={lot_size:.2f}")
-                else:
-                    lot_size *= 2.0  # Double power
-                    logger.info(f"   ⚡ HIGH CONVICTION DETECTED ({ceo_confidence*100:.0f}%): Scaling Lot Size to {lot_size:.2f} (2x)")
+                lot_size *= 2.0  # Double power
+                logger.info(f"   ⚡ HIGH CONVICTION DETECTED ({ceo_confidence*100:.0f}%): Scaling Lot Size to {lot_size:.2f} (2x)")
 
             actual_risk_usd = sl_distance * lot_size * contract_size
             if balance < actual_risk_usd * 4:
@@ -1002,8 +731,7 @@ class MasterOrchestrator:
                     take_profit=tp_price
                 )
                 trade_executed = live_order is not None
-                
-                # 📢 DISCORD REPORT: Order Opened
+
                 if trade_executed:
                     # Save live position info
                     ticket = live_order.get('ticket') if live_order else None
@@ -1024,25 +752,6 @@ class MasterOrchestrator:
                     }
                     self.open_positions.append(pos_info)
                     self._save_live_positions()
-
-                    try:
-                        self.discord_reporter.report_order_opened(
-                            signal=decision,
-                            entry_price=pos_info['entry_price'],
-                            sl_price=sl_price,
-                            tp_price=tp_price,
-                            lot_size=lot_size,
-                            ticket=ticket,
-                            confidence=confidence,
-                            regime=regime,
-                            quant_summary=quant_res.get('technical_summary', 'N/A'),
-                            news_summary=news_res.get('fundamental_bias', 'N/A'),
-                            bull_argument=getattr(bull_res, 'reasoning', 'N/A'),
-                            bear_argument=getattr(bear_res, 'reasoning', 'N/A'),
-                            ceo_reasoning=reasoning
-                        )
-                    except Exception as dr_err:
-                        logger.error(f"Discord report failed: {dr_err}")
             else:
                 # Determine adaptive trailing stop parameters based on market regime
                 t_trigger = 0.0
@@ -1074,42 +783,6 @@ class MasterOrchestrator:
                 if self.mode == "LIVE":
                     self.last_trade_timestamp = str(datetime.now())
                     self._save_live_state()
-
-                # ─── TRADE JOURNAL ENTRY RECORDING (Integration Point 5) ───
-                # Record the full entry context (CEO/bull/bear/quant/news/critic)
-                # so the journal can feed performance digests back to the agents
-                # and the Risk Critic on subsequent trades. Fail-safe: a journal
-                # error never blocks the trade (it already executed).
-                try:
-                    ticket_for_journal = None
-                    if self.mode == "LIVE":
-                        # ticket comes from the live_order dict if present
-                        try:
-                            ticket_for_journal = live_order.get('ticket') if live_order else None
-                        except Exception:
-                            ticket_for_journal = None
-                    self.trade_journal.record_entry(
-                        ticket=ticket_for_journal,
-                        signal=decision,
-                        entry_price=execution_price,
-                        lot_size=lot_size,
-                        stop_loss=sl_price,
-                        take_profit=tp_price,
-                        confidence=confidence,
-                        regime=regime,
-                        fibo_zone=fibo_zone,
-                        macd_state=macd_cross,
-                        ceo_reasoning=reasoning,
-                        bull_reasoning=getattr(bull_res, 'reasoning', ''),
-                        bear_reasoning=getattr(bear_res, 'reasoning', ''),
-                        quant_summary=quant_res.get('technical_summary', '') if isinstance(quant_res, dict) else '',
-                        news_summary=news_res.get('fundamental_summary', '') if isinstance(news_res, dict) else '',
-                        critic_verdict=critic_result.get("verdict", ""),
-                        critic_concerns=critic_result.get("risk_concerns", ""),
-                        timestamp=str(timestamp),
-                    )
-                except Exception as j_err:
-                    logger.debug(f"TradeJournal entry recording failed (non-fatal): {j_err}")
         else:
             logger.info("   ➜ Skipping: NO_TRADE or Low Confidence")
             analysis_record["trade_executed"] = False
@@ -1122,7 +795,174 @@ class MasterOrchestrator:
                     json.dump(self.analysis_history, f, indent=2, default=str)
             except Exception as e:
                 logger.error(f"Failed to persist trade_history_log.json: {e}")
+        
+        # If H1 didn't execute a trade, try M15 as secondary timeframe
+        if not analysis_record.get("trade_executed", False) and self.market_data_m15 is not None:
+            try:
+                m15_result = self._try_m15_trade(timestamp, row)
+                if m15_result and m15_result.get("trade_executed"):
+                    return m15_result
+            except Exception as e:
+                logger.warning(f"M15 trade attempt failed: {e}")
+        
         return analysis_record
+
+    def _try_m15_trade(self, timestamp: pd.Timestamp, row: pd.Series) -> Optional[Dict]:
+        """Try to find a trade on M15 timeframe when H1 has no signal"""
+        if self.market_data_m15 is None or self.market_data_m15.empty:
+            return None
+        
+        # Find the nearest M15 candle to this timestamp
+        # Handle timezone mismatch: M15 data is tz-naive, H1 timestamp may have tz
+        ts_naive = timestamp.tz_localize(None) if hasattr(timestamp, 'tz') and timestamp.tz else timestamp
+        m15_idx = self.market_data_m15.index.get_indexer([ts_naive], method='nearest')[0]
+        if m15_idx < 0 or m15_idx >= len(self.market_data_m15):
+            return None
+        
+        m15_ts = self.market_data_m15.index[m15_idx]
+        m15_row = self.market_data_m15.iloc[m15_idx]
+        
+        # M15 candle found via nearest match — proceed with analysis
+        
+        logger.info(f"\n{'='*60}")
+        logger.info(f"📅 M15 Analysis: {m15_ts} | Price: {m15_row['close']:.2f}")
+        
+        # Run the same analysis pipeline on M15 data
+        daily_data = self.market_data_m15[:m15_ts].tail(1200)
+        hourly_data = self.market_data_m15[:m15_ts].tail(50)
+        
+        regime = self._determine_regime(daily_data)
+        fib_levels = self._calculate_fibonacci_levels(daily_data)
+        
+        # Block LOW_LIQUIDITY
+        if regime in ["LOW_LIQUIDITY"]:
+            logger.info(f"   ➜ M15 blocked: Regime {regime}")
+            return None
+        
+        # Build indicators dict for M15 quant analysis
+        # Calculate fibo zone for M15
+        m15_close = m15_row['close']
+        m15_high = fib_levels.get("0.0% (High)", m15_close)
+        m15_low = fib_levels.get("100.0% (Low)", m15_close)
+        m15_diff = m15_high - m15_low
+        m15_fibo_zone = "neutral"
+        if m15_diff > 0:
+            m15_pct = (m15_high - m15_close) / m15_diff
+            if m15_pct <= 0.236:
+                m15_fibo_zone = "premium"
+            elif m15_pct <= 0.382:
+                m15_fibo_zone = "equilibrium"
+            elif m15_pct <= 0.618:
+                m15_fibo_zone = "discount_premium"
+            elif m15_pct <= 0.786:
+                m15_fibo_zone = "all_in_market_maker"
+            else:
+                m15_fibo_zone = "deep_discount"
+        
+        # Calculate fibo circle zone for M15
+        m15_fibo_circle_zone = self._calculate_fibonacci_circles(daily_data, m15_close)
+        
+        m15_indicators = {
+            "close": m15_close,
+            "high": m15_row['high'],
+            "low": m15_row['low'],
+            "open": m15_row['open'],
+            "volume": m15_row.get('volume', 0),
+            "rsi_value": m15_row.get('rsi', 50.0),
+            "macd": m15_row.get('macd', 0.0),
+            "macd_signal": m15_row.get('macd_signal', 0.0),
+            "macd_hist": m15_row.get('macd_hist', 0.0),
+            "macd_cross": "neutral",
+            "ema_50": m15_row.get('ema_50', m15_close),
+            "ema_200": m15_row.get('ema_200', m15_close),
+            "bb_upper": m15_row.get('bb_upper', m15_close),
+            "bb_lower": m15_row.get('bb_lower', m15_close),
+            "atr": m15_row.get('atr', 20.0),
+            "fibo_zone": m15_fibo_zone,
+            "fibo_circle_zone": m15_fibo_circle_zone,
+            "regime": regime,
+            "d1_upper_wick": 0.0,
+            "d1_lower_wick": 0.0,
+        }
+        m15_context = self.data_handler.format_market_context(hourly_data, n_candles=10)
+        
+        quant_res = self.quant_analyst.analyze(m15_context, m15_indicators)
+        news_res = self.news_analyst.analyze(m15_row['close'])
+        bull_res = self.bull_agent.advocate(quant_res, news_res)
+        bear_res = self.bear_agent.advocate(quant_res, news_res)
+        bull_case = {"conviction_score": bull_res.confidence, "reasoning": bull_res.reasoning}
+        bear_case = {"conviction_score": bear_res.confidence, "reasoning": bear_res.reasoning}
+        ceo_res = self.ceo_agent.decide(
+            quant_res, news_res, bull_case, bear_case, regime, self.learning_memory
+        )
+        
+        decision = ceo_res.get("decision", "NO_TRADE")
+        confidence = ceo_res.get("confidence", 0.0)
+        reasoning = ceo_res.get("reasoning", "")
+        
+        logger.info(f"   ➜ M15 CEO Decision: {decision} | Confidence: {confidence:.2f}")
+        
+        # CEO confidence for M15: lower threshold (75%+) since M15 signals are faster
+        # Also try simpler mean reversion strategy for M15 if CEO says no
+        if decision in ["BUY", "SELL"] and confidence >= 0.75:
+            pass  # Use CEO decision
+        elif confidence < 0.75:
+            # M15 mean reversion: RSI < 30 = oversold buy, RSI > 70 = overbought sell
+            rsi_val = m15_row.get('rsi', 50.0)
+            if rsi_val < 30 and regime != "TRENDING":
+                decision = "BUY"
+                confidence = 0.78
+                logger.info(f"   ➜ M15 Mean Reversion BUY: RSI {rsi_val:.1f} < 30 (oversold)")
+            elif rsi_val > 70 and regime != "TRENDING":
+                decision = "SELL"
+                confidence = 0.78
+                logger.info(f"   ➜ M15 Mean Reversion SELL: RSI {rsi_val:.1f} > 70 (overbought)")
+        
+        if decision in ["BUY", "SELL"] and confidence >= 0.75:
+            logger.info(f"   ✅ M15 TRADE SIGNAL: {decision} @ {m15_row['close']:.2f} (Conf: {confidence:.2%})")
+            
+            # Execute trade on H1 backtester (same account)
+            rr = getattr(self.config, "RISK_REWARD_RATIO", 2.0)
+            atr_value = m15_row.get('atr', 20.0)
+            sl_distance = max(atr_value * 1.0, 5.0)
+            tp_distance = sl_distance * rr
+            
+            if decision == "BUY":
+                sl_price = m15_row['close'] - sl_distance
+                tp_price = m15_row['close'] + tp_distance
+            else:
+                sl_price = m15_row['close'] + sl_distance
+                tp_price = m15_row['close'] - tp_distance
+            
+            balance = self.backtester.current_balance
+            contract_size = 100.0
+            risk_percent = getattr(self.config, "POSITION_SIZE_PERCENT", 6.0)
+            risk_amount = balance * (risk_percent / 100.0)
+            computed_lot = risk_amount / (sl_distance * contract_size)
+            lot_size = max(0.01, round(computed_lot, 2))
+            
+            actual_risk_usd = sl_distance * lot_size * contract_size
+            logger.info(f"   ➜ M15 Executing {decision} | Size: {lot_size:.2f} | Risk: ${actual_risk_usd:.2f} | SL: {sl_price:.2f} | TP: {tp_price:.2f}")
+            
+            trade_executed = self.backtester.execute_trade(
+                timestamp=str(m15_ts),
+                price=m15_row['close'],
+                signal=decision,
+                position_size=lot_size,
+                stop_loss=sl_price,
+                take_profit=tp_price,
+                trailing_trigger=0.0,
+                trailing_lock=0.0,
+                original_sl_distance=sl_distance
+            )
+            
+            if trade_executed:
+                self.trades_today += 1
+                lesson = f"M15 Trade at {m15_ts}: {decision} @ {m15_row['close']:.2f} (Conf: {confidence:.2%})"
+                self.learning_memory.append(lesson)
+                return {"trade_executed": True, "timeframe": "M15", "decision": decision}
+        
+        return None
 
     def run_backtest(self, sample_every_n: int = 24) -> str:
         """Run complete backtest using the new 5-Agent Pipeline"""
@@ -1187,16 +1027,7 @@ class MasterOrchestrator:
             return
 
         logger.info("✅ Connection established! Monitoring XAU/USD in real-time...")
-        
-        # 📢 DISCORD REPORT: System Online (Check if connection works)
-        try:
-            rr_display = getattr(self.config, "RISK_REWARD_RATIO", 2.0)
-            self.discord_reporter.report_system_status(
-                title="🚀 GOLD SNIPER AI: ONLINE",
-                message=f"บอทเริ่มทำงานในโหมด LIVE เรียบร้อยแล้วครับ!\nสแตนด์บายเฝ้าทองคำด้วยกลยุทธ์ Boss Sniper 1:{rr_display} 🏹"
-            )
-        except: pass
-        
+
         last_analysis_time = None
         
         while True:
@@ -1245,16 +1076,7 @@ class MasterOrchestrator:
                     
                     # Execute analysis
                     self.analyze_at_timestamp(timestamp, latest_row)
-                    
-                    # 📢 DISCORD REPORT: Periodic Status (Every 3 hours to avoid spam)
-                    if self.mode == "LIVE" and now.hour % 3 == 0 and now.minute < 5:
-                        try:
-                            self.discord_reporter.report_system_status(
-                                title="🟢 AUTO-TRADE STATUS: บอททำงานปกติ",
-                                message=f"สแตนด์บายเฝ้าทองคำ XAU/USD ในตลาดจริง\nราคาทองปัจจุบัน: ${current_price:.2f}"
-                            )
-                        except: pass
-                
+
                 # Doraemon Scheduled Audit: Every Saturday at 10:00 AM, trigger automated reflection engine
                 if now.weekday() == 5 and now.hour == 10 and now.minute == 0 and now.second < 15:
                     try:
@@ -1321,7 +1143,7 @@ Write a concise reflection in Thai (2-3 sentences) explaining the market dynamic
             return f"ระบบขัดข้องในการเรียก AI: {str(e)}"
 
     def _monitor_live_positions(self):
-        """Monitors all open live positions on MT5, checks if they are closed, calculates P&L, generates lessons, and reports to Discord."""
+        """Monitors all open live positions on MT5, checks if they are closed, calculates P&L, generates lessons."""
         if not self.open_positions:
             return
 
@@ -1443,20 +1265,6 @@ Write a concise reflection in Thai (2-3 sentences) explaining the market dynamic
                             if success:
                                 pos["stop_loss"] = new_sl
                                 modified = True
-                                try:
-                                    self.discord_reporter.report_system_status(
-                                        title=f"🔄 TRAILING STOP: ปรับจุดตัดขาดทุน (Phase: {pos['trail_phase']})",
-                                        message=(
-                                            f"Ticket: **#{ticket}** | สัญลักษณ์: **XAU/USD**\n"
-                                            f"คำสั่ง: **{signal}** | ขนาด: **{pos['lot_size']:.2f} Lot**\n"
-                                            f"ราคาเปิด: **${entry_price:.2f}**\n"
-                                            f"ปรับ SL ใหม่: **${new_sl:.2f}**\n"
-                                            f"ราคาตลาดปัจจุบัน: **${curr_price:.2f}**"
-                                        ),
-                                        color=16776960
-                                    )
-                                except Exception as e:
-                                    logger.error(f"Failed to send trailing stop Discord update: {e}")
                             else:
                                 logger.error(f"Failed to modify SL on MT5 server for ticket #{ticket}")
 
@@ -1524,43 +1332,6 @@ Write a concise reflection in Thai (2-3 sentences) explaining the market dynamic
             # Append lesson to memory
             self.learning_memory.append(lesson_learned)
             logger.info(f"🧠 Live Trade Lesson Learned: {lesson_learned}")
-
-            # ─── TRADE JOURNAL EXIT RECORDING (Integration Point 5 — live side) ───
-            try:
-                self.trade_journal.record_exit(
-                    ticket=ticket,
-                    exit_price=exit_price,
-                    pnl_usd=pnl_usd,
-                    close_reason=close_reason,
-                    exit_reasoning=f"Live position #{ticket} closed: {close_reason}",
-                    lesson_learned=lesson_learned,
-                    exit_time=str(datetime.utcnow()),
-                )
-                # Keep RiskManager internal state in sync (no-op when journal
-                # is managing streaks, but keeps fallback counters consistent).
-                self.risk_manager.record_trade_result(
-                    pnl_usd=pnl_usd,
-                    close_reason=close_reason,
-                    current_time=datetime.utcnow(),
-                )
-            except Exception as j_err:
-                logger.debug(f"TradeJournal live exit update failed (non-fatal): {j_err}")
-
-            # 📢 Send detailed closure report to Discord
-            try:
-                self.discord_reporter.report_order_closed(
-                    signal=pos["signal"],
-                    entry_price=entry_price,
-                    close_price=exit_price,
-                    lot_size=pos["lot_size"],
-                    ticket=ticket,
-                    pnl_usd=pnl_usd,
-                    pnl_pips=pnl_pips,
-                    close_reason=close_reason,
-                    lesson_learned=lesson_learned
-                )
-            except Exception as e:
-                logger.error(f"Failed to send Discord close report: {e}")
 
         # Update and save
         if len(still_open) < len(self.open_positions):

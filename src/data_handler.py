@@ -135,6 +135,28 @@ class DataHandler:
         return df.dropna()
 
     @staticmethod
+    def load_mt5_csv(filepath: str = "mt5_m15_data.csv", start: str = None, end: str = None) -> pd.DataFrame:
+        """Load MT5-exported CSV data (tab-separated, MT5 format)"""
+        logger.info(f"Loading MT5 data from {filepath}...")
+        df = pd.read_csv(filepath, sep='\t')
+        # Create datetime column from DATE and TIME
+        df['datetime'] = pd.to_datetime(df['<DATE>'] + ' ' + df['<TIME>'])
+        df = df.sort_values('datetime').set_index('datetime')
+        # Rename columns to standard format
+        df = df.rename(columns={
+            '<OPEN>': 'open', '<HIGH>': 'high', '<LOW>': 'low',
+            '<CLOSE>': 'close', '<VOL>': 'volume'
+        })
+        df = df[['open', 'high', 'low', 'close', 'volume']]
+        # Filter by date range
+        if start:
+            df = df[df.index >= start]
+        if end:
+            df = df[df.index < end]
+        logger.info(f"Loaded {len(df)} M15 candles from {filepath}")
+        return df
+
+    @staticmethod
     def prepare_for_analysis(symbol: str = "GC=F", start: str = None, end: str = None, interval: str = "1h") -> pd.DataFrame:
         """
         Complete pipeline: fetch + calculate indicators
