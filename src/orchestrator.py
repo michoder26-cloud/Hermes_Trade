@@ -12,8 +12,6 @@ from config import Config, BacktestConfig
 from data_handler import DataHandler
 from agents import QuantAnalyst, NewsAnalyst, BullAgent, BearAgent, CEOAgent
 from backtester import Backtester
-from mt5_connector import MT5Connector
-
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
@@ -52,6 +50,8 @@ class MasterOrchestrator:
         self.data_handler = DataHandler()
 
         # Initialize MT5 Connector (supports native + mt5linux Docker)
+        # Lazy import to avoid connection errors when MT5 server isn't running
+        from mt5_connector import MT5Connector
         self.mt5_connector = MT5Connector()
 
         # Market data
@@ -692,32 +692,38 @@ class MasterOrchestrator:
                 balance = acc_info.balance if acc_info is not None else 10000.0
             else:
                 balance = self.backtester.current_balance
-            contract_size = 100.0  # Standard MT5 Gold Contract Size
+                contract_size = 100.0  # Standard MT5 Gold Contract Size
             
-            fixed_lot = getattr(self.config, "FIXED_LOT_SIZE", 1.0)
-            if fixed_lot and float(fixed_lot) > 0:
-                lot_size = float(fixed_lot)
-            else:
-                # User Master Directive: Risk exactly 15% of portfolio per trade to scale monthly profit to $130+ USD (13,000+ Cents)
-                risk_percent = getattr(self.config, "POSITION_SIZE_PERCENT", 15.0)
+                # 🛡️ Drawdown Guard: ลด risk อัตโนมัติเมื่อพอร์ตติดลบ
+                current_dd = 0.0
+                if hasattr(self.backtester, 'equity_curve') and len(self.backtester.equity_curve) > 0:
+                    peak = max(self.backtester.equity_curve)
+                    current_dd = (peak - balance) / peak if peak > 0 else 0.0
+            
+                risk_percent = getattr(self.config, "POSITION_SIZE_PERCENT", 17.0)
+                if current_dd > 0.50:
+                    risk_percent = min(risk_percent, 5.0)
+                    logger.info(f"   🛡️ DD > 50%: Reducing risk to {risk_percent}%")
+                elif current_dd > 0.30:
+                    risk_percent = min(risk_percent, 10.0)
+                    logger.info(f"   🛡️ DD > 30%: Reducing risk to {risk_percent}%")
+            
                 risk_amount = balance * (risk_percent / 100.0)
                 computed_lot = risk_amount / (sl_distance * contract_size)
                 lot_size = max(0.01, round(computed_lot, 2))
             
-            # Aggressive Scaling: Triple lot size if CEO is extremely confident OR if OVERRIDE_LOT_MULTIPLIER is present
-            ceo_confidence = ceo_res.get("confidence", 0.85)
-            if "[OVERRIDE_LOT_MULTIPLIER=3.0]" in reasoning:
-                lot_size *= 3.0
-                logger.info(f"   🔥 FIBO CIRCLE ALL-IN OVERRIDE DETECTED: Scaling Lot Size to {lot_size:.2f} (3x Risk!)")
-            elif ceo_confidence >= 0.95:
-                lot_size *= 3.0  # Triple power
-                logger.info(f"   🔥 ULTRA CONVICTION DETECTED ({ceo_confidence*100:.0f}%): Scaling Lot Size to {lot_size:.2f} (3x)")
-            elif ceo_confidence >= 0.90:
-                lot_size *= 2.0  # Double power
-                logger.info(f"   ⚡ HIGH CONVICTION DETECTED ({ceo_confidence*100:.0f}%): Scaling Lot Size to {lot_size:.2f} (2x)")
-
-            actual_risk_usd = sl_distance * lot_size * contract_size
-            if balance < actual_risk_usd * 4:
+                # Dynamic lot sizing — no hard cap, compounding เต็มที่
+                # Aggressive Scaling: Triple lot size if CEO is extremely confident OR if OVERRIDE_LOT_MULTIPLIER is present
+                ceo_confidence = ceo_res.get("confidence", 0.85)
+                if "[OVERRIDE_LOT_MULTIPLIER=3.0]" in reasoning:
+                    lot_size *= 3.0
+                    logger.info(f"   🔥 FIBO CIRCLE ALL-IN OVERRIDE DETECTED: Scaling Lot Size to {lot_size:.2f} (3x Risk!)")
+                elif ceo_confidence >= 0.95:
+                    lot_size *= 3.0  # Triple power
+                    logger.info(f"   🔥 ULTRA CONVICTION DETECTED ({ceo_confidence*100:.0f}%): Scaling Lot Size to {lot_size:.2f} (3x)")
+                elif ceo_confidence >= 0.90:
+                    lot_size *= 2.0  # Double power
+                    logger.info(f"   ⚡ HIGH CONVICTION DETECTED ({ceo_confidence*100:.0f}%): Scaling Lot Size to {lot_size:.2f} (2x)")
                 logger.warning(f"   ⚠️ WARNING: Balance (${balance:.2f}) is extremely low! Min risk/trade is ${actual_risk_usd:.2f} ({actual_risk_usd/balance*100:.1f}% of port). Recommend switching to a Cent Account.")
 
             logger.info(f"   ➜ Executing {decision} | Sizing: {lot_size:.2f} | Risk per trade: ${actual_risk_usd:.2f} ({actual_risk_usd/balance*100:.1f}%) | SL: {sl_price:.2f} | TP: {tp_price:.2f}")
@@ -936,7 +942,21 @@ class MasterOrchestrator:
             
             balance = self.backtester.current_balance
             contract_size = 100.0
-            risk_percent = getattr(self.config, "POSITION_SIZE_PERCENT", 6.0)
+            
+            # 🛡️ Drawdown Guard: ลด risk อัตโนมัติเมื่อพอร์ตติดลบ
+            current_dd = 0.0
+            if hasattr(self.backtester, 'equity_curve') and len(self.backtester.equity_curve) > 0:
+                peak = max(self.backtester.equity_curve)
+                current_dd = (peak - balance) / peak if peak > 0 else 0.0
+            
+            risk_percent = getattr(self.config, "POSITION_SIZE_PERCENT", 17.0)
+            if current_dd > 0.50:
+                risk_percent = min(risk_percent, 5.0)
+                logger.info(f"   🛡️ M15 DD > 50%: Reducing risk to {risk_percent}%")
+            elif current_dd > 0.30:
+                risk_percent = min(risk_percent, 10.0)
+                logger.info(f"   🛡️ M15 DD > 30%: Reducing risk to {risk_percent}%")
+            
             risk_amount = balance * (risk_percent / 100.0)
             computed_lot = risk_amount / (sl_distance * contract_size)
             lot_size = max(0.01, round(computed_lot, 2))

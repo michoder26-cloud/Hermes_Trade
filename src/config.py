@@ -33,8 +33,9 @@ class Config:
     BACKTESTING_START_DATE = os.getenv("BACKTESTING_START_DATE", "2023-01-01")
     BACKTESTING_END_DATE = os.getenv("BACKTESTING_END_DATE", "2024-12-31")
     INITIAL_BALANCE = float(os.getenv("INITIAL_BALANCE", 10000))
-    POSITION_SIZE_PERCENT = float(os.getenv("POSITION_SIZE_PERCENT", 6.0))
+    POSITION_SIZE_PERCENT = float(os.getenv("POSITION_SIZE_PERCENT", 7.5))
     FIXED_LOT_SIZE = float(os.getenv("FIXED_LOT_SIZE", 0.0)) # Use 0 to enable dynamic scaling
+    MAX_LOT_SIZE = float(os.getenv("MAX_LOT_SIZE", 999.0))  # Dynamic — no hard cap, drawdown guard protects
     MAX_DAILY_TRADES = int(os.getenv("MAX_DAILY_TRADES", 10))
 
     # Risk Management

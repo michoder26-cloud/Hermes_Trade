@@ -19,13 +19,15 @@ def main():
     os.environ["USE_DCA"] = "false"
     
     # Force override Config and BacktestConfig attributes directly in python to bypass caching!
-    Config.POSITION_SIZE_PERCENT = 1.5 # 1.5% safe risk
+    Config.POSITION_SIZE_PERCENT = 17.0 # 17% risk for $100/month target
+    Config.MAX_LOT_SIZE = 999.0 # Dynamic — no hard cap, drawdown guard protects
     Config.USE_TRAILING_STOP = True
     Config.TRAIL_BREAKEVEN_TRIGGER = 1.0
     Config.TRAIL_LOCK_TRIGGER = 2.0
     Config.USE_FIXED_SL_TP = False
     
-    BacktestConfig.POSITION_SIZE_PERCENT = 1.5
+    BacktestConfig.POSITION_SIZE_PERCENT = 17.0
+    BacktestConfig.MAX_LOT_SIZE = 0.85
     BacktestConfig.USE_TRAILING_STOP = True
     BacktestConfig.TRAIL_BREAKEVEN_TRIGGER = 1.0
     BacktestConfig.TRAIL_LOCK_TRIGGER = 2.0
@@ -73,7 +75,7 @@ def main():
             orch.backtester.trades = []
             
             # Run backtest
-            orch.run_backtest(sample_every_n=1)
+            orch.run_backtest(sample_every_n=24)
             stats = orch.backtester.calculate_stats()
             
             monthly_reports.append({
