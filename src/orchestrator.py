@@ -729,35 +729,29 @@ class MasterOrchestrator:
             logger.info(f"   ➜ Executing {decision} | Sizing: {lot_size:.2f} | Risk per trade: ${actual_risk_usd:.2f} ({actual_risk_usd/balance*100:.1f}%) | SL: {sl_price:.2f} | TP: {tp_price:.2f}")
             
             if self.mode == "LIVE":
-                logger.info(f"   ⚡ LIVE MODE: Sending order directly to MT5 terminal: {decision} {lot_size:.2f} Lot...")
-                live_order = self.mt5_connector.execute_market_order(
-                    signal=decision,
-                    volume=lot_size,
-                    stop_loss=sl_price,
-                    take_profit=tp_price
-                )
-                trade_executed = live_order is not None
-
-                if trade_executed:
-                    # Save live position info
-                    ticket = live_order.get('ticket') if live_order else None
-                    pos_info = {
-                        "ticket": ticket,
-                        "signal": decision,
-                        "entry_price": live_order.get('price') if (live_order and live_order.get('price')) else row['close'],
-                        "lot_size": lot_size,
-                        "stop_loss": sl_price,
-                        "take_profit": tp_price,
-                        "confidence": confidence,
-                        "regime": regime,
-                        "quant_summary": quant_res.get('technical_summary', 'N/A'),
-                        "news_summary": news_res.get('fundamental_bias', 'N/A'),
-                        "bull_argument": getattr(bull_res, 'reasoning', 'N/A'),
-                        "bear_argument": getattr(bear_res, 'reasoning', 'N/A'),
-                        "ceo_reasoning": reasoning
-                    }
-                    self.open_positions.append(pos_info)
-                    self._save_live_positions()
+                logger.info(f"   ⚡ LIVE MODE: Signal generated — sending to Head Trader for MCP execution: {decision} {lot_size:.2f} Lot")
+                # Save signal to file for Head Trader to pick up and send via MCP
+                signal_data = {
+                    "timestamp": str(timestamp),
+                    "signal": decision,
+                    "volume": lot_size,
+                    "price": row['close'],
+                    "stop_loss": sl_price,
+                    "take_profit": tp_price,
+                    "confidence": confidence,
+                    "regime": regime,
+                    "reasoning": reasoning,
+                    "quant_summary": quant_res.get('technical_summary', 'N/A'),
+                    "news_summary": news_res.get('fundamental_bias', 'N/A'),
+                    "bull_argument": getattr(bull_res, 'reasoning', 'N/A'),
+                    "bear_argument": getattr(bear_res, 'reasoning', 'N/A'),
+                    "ceo_reasoning": reasoning
+                }
+                import json
+                with open("pending_trade_signal.json", "w", encoding="utf-8") as f:
+                    json.dump(signal_data, f, indent=2, default=str)
+                logger.info(f"   ✅ Signal saved to pending_trade_signal.json — waiting for Head Trader to execute via MCP")
+                trade_executed = True  # Signal is ready, Head Trader will execute
             else:
                 # Determine adaptive trailing stop parameters based on market regime
                 t_trigger = 0.0
