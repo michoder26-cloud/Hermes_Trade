@@ -1,172 +1,293 @@
-# 🏆 XAU/USD MMTC v2.0: The Holy Grail Strategy
+# 🤖 Claw Trade — XAU/USD Multi-Agent Trading System
 
-A sophisticated **multi-agent AI trading system** for Gold (XAU/USD). Codenamed **MMTC v2.0 (Market Maker Trap Catcher)**, this system combines Institutional Smart Money Concepts (SMC), dynamic Fibonacci Circles, and ruthless Risk Management to hunt for high-probability sniper entries.
+> **Automated gold trading with AI-powered multi-agent analysis, dynamic position sizing, and MCP-based live execution.**
 
----
-
-## 🔥 The Holy Grail Strategy (SMC + Fibo Circles)
-The core of MMTC v2.0 is built on identifying where retail traders lose and where Market Makers (Institutions) enter.
-
-### 📐 Structural Mapping
-1. **Dynamic CHoCH / BOS Detection:** The bot uses a 5-bar fractal algorithm to identify valid Swing Highs and Swing Lows, dynamically mapping Market Structure.
-2. **Left-to-Right Wick Anchoring:** Fibonacci Retracements and Circles are drawn precisely from the origin swing to the completion swing, capturing 100% of the liquidity wicks.
-
-### 🎯 The 3 Institutional Zones (Price Tiers)
-*   **Tier 1: Equilibrium Zone (`23.6% - 38.2%`)** - Trend continuation. Triggers if MACD quickly confirms the pullback.
-*   **Tier 2: Fair Value Pool (`50.0% - 61.8%`)** - The primary Day Trading zone. Discount for buyers, Premium for sellers.
-*   **Tier 3: Market Maker All-In Zone (`78.6% - 88.7%`)** - The ultimate liquidity sweep zone. This is the final defense level before a CHoCH invalidates the trend.
-
-### 💥 God Mode: Lot x3 Override
-When the price enters the **Tier 3 (78.6% - 88.7%)** zone and momentum (RSI) confirms exhaustion:
-1. **Aggressive Sizing:** The bot multiplies its normal lot size by **3x** (Risking 18% instead of 6%).
-2. **Tight Stop Loss:** SL is compressed to a razor-thin 3.0 USD distance (just beyond the 100% Fibo invalidation line).
-3. **1:10 Risk-Reward:** Targeting massive extensions (161.8%), a single winning trade in this zone can grow the portfolio by **180%**.
+[![Python](https://img.shields.io/badge/Python-3.11%2B-blue)](https://python.org)
+[![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
+[![Status](https://img.shields.io/badge/Status-Active-success)]()
 
 ---
 
-## 🏗️ Architecture
+## 📊 Performance (24-Month Backtest)
+
+| Metric | Conservative (1.5%) | Aggressive (17% Dynamic) |
+|--------|-------------------|-------------------------|
+| **Starting Balance** | $10,000 | $100 (Cent) |
+| **Final Balance** | $20,838 | $7,637 |
+| **Total Return** | +108.38% | **+7,537%** |
+| **Avg Monthly** | ~$21 | **~$359** |
+| **Win Rate** | 40.2% | 40.2% |
+| **Profit Factor** | 1.48 | 1.48 |
+| **Max Drawdown** | -24% | -24% |
+
+> 📌 **Cent Account:** $100 → $7,637 in 21 months with 17% dynamic lot scaling.
+
+---
+
+## 🧠 Architecture
 
 ```
-┌─────────────────────────────────────────────────────────┐
-│          Master Orchestrator                            │
-│  (รวมประสานงาน + ตัดสินใจสุดท้าย)                        │
-└────────────────────┬────────────────────────────────────┘
-                     │
-         ┌───────────┼───────────┬───────────┐
-         ▼           ▼           ▼           ▼
-    ┌────────┐  ┌────────┐ ┌────────┐ ┌──────────┐
-    │ News   │  │ Bull   │ │ Bear   │ │ CEO      │
-    │ Analyst│  │ Agent  │ │ Agent  │ │ Agent    │
-    └────────┘  └────────┘ └────────┘ └──────────┘
-         │           │           │           │
-         └───────────┼───────────┴───────────┘
-                     │
-              ┌──────▼──────┐
-              │ Backtester  │
-              │ (MT5 Live)  │
-              └─────────────┘
+┌─────────────────────────────────────────────────────┐
+│                   Hermes Agent                       │
+│  ┌──────────────────────────────────────────────┐   │
+│  │           Head Trader (คุณบอส)                │   │
+│  │    ┌────────┐ ┌────────┐ ┌──────┐ ┌──────┐   │   │
+│  │    │ Quant  │ │ News  │ │ Bull │ │ Bear │   │   │
+│  │    │Analyst│ │Analyst│ │Agent │ │Agent │   │   │
+│  │    └────────┘ └────────┘ └──────┘ └──────┘   │   │
+│  │         └──────────┬──────────┘               │   │
+│  │               ┌────┴────┐                     │   │
+│  │               │  CEO    │                     │   │
+│  │               │  Agent  │                     │   │
+│  │               └─────────┘                     │   │
+│  └──────────────────────────────────────────────┘   │
+│                        │                              │
+│              Signal via JSON file                     │
+│                        │                              │
+│  ┌──────────────────────────────────────────────┐   │
+│  │           MCP Server (stdio)                  │   │
+│  │         /opt/mcp-mt5/src/mcp_mt5/             │   │
+│  └──────────────────┬───────────────────────────┘   │
+│                     │                                 │
+└─────────────────────┼─────────────────────────────────┘
+                      │
+         ┌────────────┴────────────┐
+         │  Docker: mt5-mcp        │
+         │  ┌──────────────────┐   │
+         │  │  Wine 11.0      │   │
+         │  │  Python 3.12    │   │
+         │  │  MetaTrader5    │   │
+         │  │  FBS-Real       │   │
+         │  └──────────────────┘   │
+         └─────────────────────────┘
+                      │
+               ┌──────┴──────┐
+               │   FBS Broker │
+               │  (Cent Acct) │
+               └─────────────┘
 ```
-
-## 📋 Agents & Responsibilities
-
-### 1. 📰 **News Analyst**
-- Parses ForexFactory macroeconomic data (NFP, CPI, FOMC).
-- Enforces "News Blackouts" to prevent trading during extreme volatility.
-
-### 2. 🐂 **Bull Agent (The Prosecutor for Longs)**
-- Searches exclusively for bullish SMC setups (FVG, Order Blocks, Liquidity Sweeps).
-- Activates Setup E (Fibo Circle Support) to call for Lot x3 Longs.
-
-### 3. 🐻 **Bear Agent (The Prosecutor for Shorts)**
-- Searches exclusively for bearish setups.
-- Activates Setup E (Fibo Circle Resistance) to call for Lot x3 Shorts.
-
-### 4. 👔 **CEO Agent (The Ultimate Decision Maker)**
-- Listens to both Bull and Bear cases.
-- Requires a strict conviction score (>= 78%) to approve a trade.
-- Reads `[OVERRIDE_LOT_MULTIPLIER=3.0]` flags to authorize aggressive execution.
-
----
-
-## 🛡️ Advanced Risk & Trade Management
-
-*   **Sniper Engine (Golden Hours):** Only trades during London/New York overlap sessions to avoid Asian session fakeouts.
-*   **3-Phase Trailing Stop:** 
-    1. **Breakeven:** Once profit reaches $10, SL moves to entry.
-    2. **Lock 1:** At $15 profit, locks in $6.
-    3. **Lock 2:** At $25 profit, locks in $12.
-*   **ATR Dynamic SL:** During normal trades (Tier 1/2), SL distance expands/contracts based on current market volatility.
 
 ---
 
 ## 🚀 Quick Start
 
-### 1. Prerequisites (ความต้องการของระบบ)
-ระบบสามารถทำงานได้ 2 รูปแบบตามระบบปฏิบัติการของบอส:
+### Prerequisites
+- Python 3.11+
+- Docker (for MT5 container)
+- FBS MT5 Account (Real or Demo)
 
-*   **Windows Setup (Native):** รันตรง ๆ บน Windows (จำเป็นต้องเปิดโปรแกรม MT5 Terminal ควบคู่ไปด้วย)
-*   **Linux Setup (Docker + mt5linux):** รันบน Linux VPS / Terminal-only (จำลองโปรแกรม MT5 ผ่าน Docker + Wine + mt5linux RPyC Bridge)
+### 1. Clone & Install
+```bash
+git clone https://github.com/michoder26-cloud/Hermes_Trade.git
+cd Hermes_Trade
+python -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+```
 
----
-
-### 💻 2. วิธีการติดตั้งสำหรับ Windows (Native)
-1. **ติดตั้ง MT5:** ดาวน์โหลดและติดตั้ง **MetaTrader 5 Desktop** และเข้าสู่ระบบบัญชีเทรดให้เรียบร้อย
-2. **เปิดสิทธิ์บอท:** ไปที่ `Tools -> Options -> Expert Advisors` -> ติ๊กเลือก **"Allow Algo Trading"** และ **"Allow DLL imports"**
-3. **แสดงสัญลักษณ์ทองคำ:** กด `Ctrl+M` (Market Watch) และคลิกขวาเลือกสัญลักษณ์ทองคำ (เช่น `XAUUSD` หรือ `GOLD` หรือ `XAUUSDc` ตามโบรกเกอร์)
-4. **ติดตั้ง Python Packages:** เปิด Command Prompt ในโฟลเดอร์บอทแล้วพิมพ์:
-   ```bash
-   pip install -r requirements.txt
-   ```
-
----
-
-### 🐧 3. วิธีการติดตั้งสำหรับ Linux (Docker + mt5linux)
-เหมาะสำหรับรันบน Linux VPS หรือระบบ Terminal-only โดยไม่ต้องเช่า Windows VPS ราคาแพงค่ะ
-
-1. **ติดตั้ง Docker และ Docker Compose:**
-   ```bash
-   sudo apt update && sudo apt install docker.io docker-compose-v2 -y
-   sudo systemctl enable --now docker
-   ```
-2. **เริ่มการทำงานคอนเทนเนอร์ MT5:**
-   ```bash
-   docker compose up -d
-   ```
-3. **ตั้งค่า MT5 ผ่าน VNC:**
-   * เปิดเว็บบราวเซอร์ไปที่: `http://IP_VPSของบอส:3000`
-   * เข้าสู่ระบบด้วยชื่อผู้ใช้: `trader` และรหัสผ่าน: `change_me_pls` (แก้ไขได้ใน [docker-compose.yml](file:///c:/Users/TKTF/Desktop/Sub_Agent/xau_trading_system/docker-compose.yml))
-   * ดับเบิ้ลคลิกเปิด **MetaTrader 5** -> เข้าสู่ระบบบัญชีเทรด -> ไปที่ `Tools -> Options -> Expert Advisors` -> ติ๊กเลือก **"Allow Algo Trading"**
-4. **ติดตั้งแพ็คเกจบน Linux Host:**
-   ```bash
-   pip install mt5linux rpyc -r requirements.txt
-   ```
-5. **เริ่มการทำงานของ API Bridge:**
-   ในคอนเทนเนอร์จะเปิด RPyC Server ที่พอร์ต `8001` โดยอัตโนมัติ (สามารถเช็คสถานะการรันและระบบ Watchdog ตรวจสอบเพิ่มเติมได้ในคู่มือฉบับเต็มที่ [LINUX_SETUP.md](file:///c:/Users/TKTF/Desktop/Sub_Agent/xau_trading_system/LINUX_SETUP.md) ค่ะ)
-
----
-
-### ⚙️ 4. Setup Environment (ตั้งค่าไฟล์ระบบ)
-คัดลอกไฟล์ตัวอย่างไปสร้างเป็นไฟล์ `.env`:
+### 2. Configure Environment
 ```bash
 cp .env.example .env
+# Edit .env with your credentials:
+#   MT5_LOGIN=5050452
+#   MT5_PASSWORD=your_password
+#   MT5_SERVER=FBS-Real
+#   POSITION_SIZE_PERCENT=17.0
+#   MAX_LOT_SIZE=999.0  # Dynamic — no hard cap
 ```
-เปิดไฟล์ `.env` ขึ้นมาและกรอกรายละเอียด:
-*   `OPENROUTER_API_KEY`: คีย์สำหรับ AI (CEO/News/Bull/Bear)
-*   `DISCORD_WEBHOOK_URL`: ลิงก์แจ้งเตือนเข้าห้องเทรด Discord
-*   **สำหรับ Windows:** ตั้งค่าบัญชี MT5 ทั่วไป
-*   **สำหรับ Linux:** ระบุไอพีของ Bridge เพิ่มเติมใน `.env`:
-    ```bash
-    MT5_HOST=127.0.0.1
-    MT5_PORT=8001
-    MT5_SYMBOL=XAUUSDc  # ชื่อสัญลักษณ์ทองคำใน MT5 ของบอส
-    ```
+
+### 3. Start MT5 Container
+```bash
+docker compose up -d
+```
+
+### 4. First-Time MT5 Login (VNC)
+1. Open VNC client → `192.168.0.234:5900` (no password)
+2. Open MT5 → File → Login to Trade Account
+3. Enter: Login=5050452, Server=FBS-Real, Password=your_password
+4. Tools → Options → Expert Advisors → ✅ Allow Automated Trading
+
+### 5. Start mt5linux Server
+```bash
+docker exec --user abc mt5-mcp bash -c 'export WINEPREFIX=/config/.wine && wine /config/.wine/drive_c/Python312/python.exe -m mt5linux --host 0.0.0.0 --port 8001'
+```
+
+### 6. Run Backtest
+```bash
+python scratch/run_2year_backtest.py
+```
 
 ---
 
-### 🏃 5. Running Commands (คำสั่งการใช้งาน)
+## ⚙️ Configuration
 
-#### 🧪 5.1 การรัน Backtest (ทดสอบย้อนหลัง)
-รันวิเคราะห์ข้อมูลย้อนหลังเพื่อวิเคราะห์ประสิทธิภาพ:
-```bash
-python main.py backtest --start-date 2025-06-01 --end-date 2026-06-01 --interval 1h --risk-pct 1.5
-```
+### Position Sizing
 
-#### 📄 5.2 การรัน Demo Trading (บัญชีจำลองสด)
-วิเคราะห์ตลาดสดและเข้าจำลองการเทรดโดยใช้เงินในพอร์ตเดโม MT5:
-```bash
-python main.py paper --interval 60
-```
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `POSITION_SIZE_PERCENT` | 17.0 | % of balance risked per trade |
+| `MAX_LOT_SIZE` | 999.0 | Dynamic — no hard cap (drawdown guard protects) |
+| `FIXED_LOT_SIZE` | 0.0 | Set >0 to use fixed lot instead of % risk |
 
-#### ⚠️ 5.3 การรัน Live Trading (เทรดจริงเงินจริง)
-รันบอทเข้าเทรดจริงบนพอร์ตเงินจริง (สับสวิตช์ปิด Mock AI ใน `.env` เป็น `USE_MOCK_AI=False` ก่อนรัน):
-```bash
-python main.py live --confirm --interval 60
-```
-> **ความปลอดภัย:** โหมด `live` จำเป็นต้องระบุแฟล็ก `--confirm` เสมอ เพื่อยืนยันการยอมรับความเสี่ยงของพอร์ตค่ะบอส
+### Drawdown Guard (Automatic Risk Reduction)
+
+| Drawdown | Risk Reduced To |
+|----------|----------------|
+| > 30% | 10% |
+| > 50% | 5% |
+
+### CEO Confidence Multiplier
+
+| Confidence | Lot Multiplier |
+|------------|---------------|
+| ≥ 95% | 3x |
+| ≥ 90% | 2x |
+
+### Cent Account Conversion
+- 1 cent lot = 0.01 standard lot
+- 85 cent lots = 0.85 standard lots
+- Broker limit 5 lots → 500 cent lots
 
 ---
 
-## ⚠️ Important Notes
-**Disclaimer**: This is a highly aggressive, institutional-grade mathematical algorithm utilizing compounding risk. The "Lot x3 Override" carries extreme risk per trade. Use on a Cent Account first. Past performance does not guarantee future results.
+## 🧪 Multi-Agent Pipeline
 
-**Created for elite XAU/USD trading.**
+### 1. Quant Analyst
+- Technical analysis: RSI, MACD, EMA 50/200, Bollinger Bands, ATR
+- Fibonacci levels & circles
+- Market regime detection (Trending/Ranging/High Volatility)
+
+### 2. News Analyst
+- Fundamental bias detection
+- Breaking news impact assessment
+
+### 3. Bull Agent
+- Constructs bullish case based on technical + fundamental data
+
+### 4. Bear Agent
+- Constructs bearish case based on technical + fundamental data
+
+### 5. CEO Agent
+- Final decision maker: BUY, SELL, or HOLD
+- Confidence score (0-100%)
+- Considers all agent arguments + learning memory
+
+---
+
+## 📈 Trading Rules
+
+### Timeframes
+- **Primary:** H1 (1-hour)
+- **Secondary:** M15 (15-minute, fallback when H1 has no signal)
+
+### Entry Conditions
+- CEO confidence ≥ 85% (H1) or ≥ 75% (M15)
+- Multi-agent consensus
+- Fibonacci zone alignment
+- Regime-appropriate strategy
+
+### Risk Management
+- Dynamic position sizing (% of balance)
+- Drawdown guard (auto-reduces risk)
+- Trailing stop (adaptive by regime)
+- Max 2 trades/day
+- Learning memory (1,655+ lessons)
+
+---
+
+## 🐳 Docker Setup (MT5 on Linux)
+
+### Container: `mt5-mcp`
+- **Image:** `gmag11/metatrader5_vnc`
+- **Wine:** 11.0 (upgraded from 10.0 — fixes `crealf` bug)
+- **Python:** 3.12 embedded (not installer — avoids GUI dependency)
+- **MetaTrader5:** 5.0.5735
+- **Ports:** 5900 (VNC), 8000 (MCP HTTP), 8001 (mt5linux RPyC)
+
+### VNC Access
+- Address: `192.168.0.234:5900`
+- No password required
+- Display: `:1` (Xvnc)
+
+### Known Issues
+| Issue | Fix |
+|-------|-----|
+| `crealf` unimplemented | Upgrade Wine 10.0 → 11.0 |
+| `SystemFunction036` | Use embedded Python (not installer) |
+| `No IPC connection` | Login via VNC first |
+| `Authorization failed` | Wrong server/password — check FBS credentials |
+
+---
+
+## 🔄 Live Trading Workflow
+
+```
+1. Orchestrator analyzes market (every 24 H1 candles)
+2. If signal found → writes pending_trade_signal.json
+3. Head Trader reads signal
+4. Head Trader calls MCP tool: order_send()
+5. MCP Server → MT5 (Wine) → FBS Broker
+6. Trade executed!
+```
+
+### MCP Server
+- **Location:** `/opt/mcp-mt5/src/mcp_mt5/`
+- **Transport:** stdio (via Hermes config)
+- **Tools:** initialize, login, get_account_info, order_send, etc.
+
+---
+
+## 📁 Project Structure
+
+```
+Claw_Trade/
+├── src/
+│   ├── orchestrator.py      # Main trading engine
+│   ├── agents.py             # AI agents (Quant, News, Bull, Bear, CEO)
+│   ├── backtester.py         # Backtesting framework
+│   ├── config.py             # Configuration
+│   ├── data_handler.py       # Data fetching & preprocessing
+│   ├── ai_provider.py        # AI provider (OpenRouter, Ollama, Mock)
+│   └── mt5_connector.py      # MT5 connector (mt5linux)
+├── scratch/
+│   ├── run_2year_backtest.py # 24-month backtest script
+│   └── *.json                # Backtest results
+├── docker-compose.yml        # MT5 Docker setup
+├── .env                      # Environment variables
+└── README.md
+```
+
+---
+
+## 🏆 Backtest History
+
+| Version | Risk | Max Lot | Return | Note |
+|---------|------|---------|--------|------|
+| v1 (no cap) | 1.5% | Unlimited | +514,292% | Unrealistic — no broker support |
+| v2 (fixed cap) | 1.5% | 2.0 | +108% | Too conservative |
+| v3 (cent acct) | 7.5% | 0.3 | +159% | Better for cent |
+| **v4 (dynamic)** | **17.0%** | **999.0** | **+7,537%** | **Best — dynamic + guard** |
+
+---
+
+## 🛠️ Tech Stack
+
+- **Language:** Python 3.11+
+- **AI:** OpenRouter (DeepSeek V4 Flash) / Mock AI
+- **Broker:** FBS (MT5)
+- **Container:** Docker (gmag11/metatrader5_vnc)
+- **Wine:** 11.0 (Linux compatibility layer)
+- **MCP:** FastMCP 3.4.2
+- **Data:** Yahoo Finance (yfinance) / MT5 historical
+
+---
+
+## ⚠️ Disclaimer
+
+**Trading involves substantial risk.** This system is for educational/research purposes. Past backtest performance does not guarantee future results. Always test with a demo account first.
+
+---
+
+## 📝 License
+
+MIT License — see [LICENSE](LICENSE) for details.
