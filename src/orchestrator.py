@@ -965,7 +965,10 @@ class MasterOrchestrator:
         return None
 
     def run_backtest(self, sample_every_n: int = 24) -> str:
-        """Run complete backtest using the new 5-Agent Pipeline"""
+        """Run complete backtest using the new 5-Agent Pipeline
+        Iterates EVERY candle for stop-level checks, but only runs AI analysis
+        every sample_every_n candles to prevent look-ahead bias.
+        """
         if self.market_data is None:
             self.load_market_data()
 
@@ -979,8 +982,8 @@ class MasterOrchestrator:
         # Track month for recurring DCA deposits
         last_month = None
 
-        # Run cycle
-        for idx in range(0, len(self.market_data), sample_every_n):
+        # Run cycle — iterate EVERY candle for stop checks, AI analysis every sample_every_n
+        for idx in range(0, len(self.market_data)):
             timestamp = self.market_data.index[idx]
             row = self.market_data.iloc[idx]
 
@@ -992,11 +995,25 @@ class MasterOrchestrator:
                     self.backtester.deposit(10000.0)
             last_month = current_month
 
-            try:
-                self.analyze_at_timestamp(timestamp, row)
-            except Exception as e:
-                logger.error(f"Error during analysis at {timestamp}: {e}")
-                continue
+            # 🛡️ ALWAYS check stop levels on EVERY candle (prevents look-ahead bias)
+            if hasattr(self, 'backtester') and self.backtester.open_positions:
+                try:
+                    self.backtester.check_stop_levels(
+                        timestamp=str(timestamp),
+                        current_price=row['close'],
+                        high_price=row.get('high', row['close']),
+                        low_price=row.get('low', row['close'])
+                    )
+                except Exception as e:
+                    logger.error(f"Error checking stop levels at {timestamp}: {e}")
+
+            # Only run AI analysis every sample_every_n candles
+            if idx % sample_every_n == 0:
+                try:
+                    self.analyze_at_timestamp(timestamp, row)
+                except Exception as e:
+                    logger.error(f"Error during analysis at {timestamp}: {e}")
+                    continue
 
         # Close any leftovers
         if self.backtester.open_positions:
