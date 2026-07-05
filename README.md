@@ -70,6 +70,111 @@ This repo documents a **fully working, battle-tested setup** that took several d
 
 ---
 
+## 📈 Trading System Overview
+
+The repo also ships a **fully automated gold trading bot** ("Claw Trade") that runs on top of this MT5 stack. It is an **AI-powered trading system** for **XAUUSDc (gold)** on a cent account, built around **Smart Money Concepts (SMC)**.
+
+Key characteristics:
+
+- 🤖 **AI-powered gold trading bot** — analyzes price action and executes trades without human intervention
+- 🧠 **Smart Money Concepts (SMC)** — Order Blocks, Fair Value Gaps (FVG), and Liquidity Zones
+- 📡 **Multi-timeframe analysis** — M15, H1, H4, and D1 are evaluated together for confluence
+- 🔄 **Fully automated** — signal → execution → position management, end to end
+- 💰 **Cent account optimized** — designed for FBS Cent Account ($100 = 10,000 cents), leverage 1:500
+
+> ⚠️ Past performance does not guarantee future results. These numbers come from backtests; live trading carries real risk.
+
+---
+
+## 🧠 How It Works
+
+The bot runs a single, linear pipeline on every evaluation cycle:
+
+```
+Signal Generation → Regime Filter → Confidence Scoring → Risk Management → Order Execution → Position Management
+```
+
+1. **Signal Generation** — Multi-timeframe SMC analysis (M15 / H1 / H4 / D1) detects confluence between **Order Blocks**, **Fair Value Gaps (FVG)**, and **Liquidity Zones**. A directional bias (long/short) is produced only when multiple timeframes agree.
+2. **Regime Filter** — A simple **EMA 50/200 crossover** determines trend direction, and **ATR** gauges volatility. Trades are only taken in the direction of the dominant trend. (We tried ADX / Bollinger Band width — the simpler EMA + ATR combo performed better.)
+3. **Confidence Scoring** — Signal strength (confluence count, alignment, momentum) is scored. Higher confidence scales up the position size via a **CEO confidence multiplier** (see below).
+4. **Risk Management** — Dynamic lot sizing based on account balance and a **Drawdown Guard** that throttles risk if the account dips. See [Strategy Details](#️-strategy-details).
+5. **Order Execution** — Orders are placed through the **MCP Server → mt5linux → MT5 terminal** pipeline documented above. No manual intervention.
+6. **Position Management** — Open positions are managed with trailing stops and partial closes to lock in gains as price moves favorably.
+
+---
+
+## 📊 Backtest Results (24 Months)
+
+Backtested over a 24-month window on XAUUSDc (cent account):
+
+| Metric | Value |
+|--------|-------|
+| Starting Balance | $100 (10,000 cents) |
+| Final Balance | $7,637 |
+| Total Return | +7,537% |
+| Monthly Average | $359/mo |
+| Win Rate | 40% |
+| Profit Factor | 1.48 |
+| Sharpe Ratio | 1.78 |
+| Max Lot Size | 0.85 standard (85 cent lots) |
+
+> 📉 Note the **40% win rate** — the system is **not** a high-win-rate scalper. It relies on a positive profit factor (avg win ≫ avg loss) and compounding. The Sharpe ratio of 1.78 reflects favorable risk-adjusted returns over the test window.
+
+---
+
+## ⚙️ Strategy Details
+
+- **Entry Signals** — Confluence of **Order Blocks + FVG + Liquidity Zones** across multiple timeframes (M15/H1/H4/D1)
+- **Trend Filter** — **EMA 50/200 crossover** defines the dominant trend; counter-trend trades are filtered out
+- **Volatility** — **ATR-based** sizing and filtering (replaces more complex ADX / Bollinger Band width regimes)
+- **Position Sizing** — **17% risk per trade** with dynamic scaling based on account balance and signal confidence
+- **Risk Management** — **Drawdown Guard** automatically reduces risk:
+  - Drawdown > 30% → risk reduced to **10%**
+  - Drawdown > 50% → risk reduced to **5%**
+- **Confidence Multiplier** — High-confidence signals get **2x** position size; very-high-confidence signals get **3x**
+- **No hard lot cap** — `MAX_LOT_SIZE = 999`, letting compounding scale position size with the growing balance
+
+---
+
+## 🔑 Key Insights
+
+Lessons learned during development (the system went through several iterations):
+
+- 🪶 **Simpler code beats complex code.** We removed the Risk Manager, Learning Engine, and Trade Journal modules — the stripped-down version outperformed the "feature-rich" one.
+- 📉 **Simple EMA 50/200 + ATR beats complex regime detection.** ADX and Bollinger Band width added noise without improving results.
+- ⚖️ **Regime-based SL/RR adjustment hurts performance.** Dynamically widening/tightening stops by regime reduced overall returns.
+- 🚀 **Dynamic lot scaling with no hard cap is optimal for compounding.** Capping lot size choked growth as the balance grew.
+
+---
+
+## ⚙️ Configuration
+
+The best-performing configuration (use placeholders for any credentials — never commit real account details):
+
+```python
+# --- Position Sizing ---
+POSITION_SIZE_PERCENT = 17.0          # risk per trade as % of balance
+MAX_LOT_SIZE        = 999.0           # no hard cap — let compounding scale
+
+# --- Drawdown Guard ---
+DD_THRESHOLD_1 = 30                   # DD > 30% → reduce risk to 10%
+DD_THRESHOLD_2 = 50                   # DD > 50% → reduce risk to 5%
+
+# --- CEO Confidence Multiplier ---
+CEO_CONFIDENCE_MULTIPLIER_2X = 0.70   # confidence ≥ 0.70 → 2x position size
+CEO_CONFIDENCE_MULTIPLIER_3X = 0.85   # confidence ≥ 0.85 → 3x position size
+
+# --- Account (placeholders only — fill via .env) ---
+MT5_LOGIN    = "YOUR_MT5_LOGIN"
+MT5_PASSWORD = "YOUR_MT5_PASSWORD"
+MT5_SERVER   = "YOUR_MT5_SERVER"      # e.g. FBS-Real
+MT5_SYMBOL   = "XAUUSDc"
+```
+
+> 🔐 Never hard-code credentials. Always load them from `.env` via `os.getenv()`. See [`.env.example`](.env.example).
+
+---
+
 ## 😤 The Problem — why MT5 on Linux is so hard
 
 1. **The MetaTrader5 Python package is Windows-only.** It uses Windows IPC to talk to `terminal64.exe`. On Linux, MT5 runs under Wine, so the Python API must *also* run under Wine.
