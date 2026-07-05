@@ -1,0 +1,29 @@
+# --- Secrets ---
+.env
+
+# --- Logs / runtime data ---
+*.log
+logs/
+
+# --- Python ---
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+venv/
+.venv/
+
+# --- VNC / Docker runtime ---
+.vnc/
+*.sock
+
+# --- Editor / OS ---
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
