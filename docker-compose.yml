@@ -1,0 +1,18 @@
+services:
+  mt5:
+    image: gmag11/metatrader5_vnc
+    container_name: claw-trade-mt5
+    restart: unless-stopped
+    ports:
+      - "3000:3000"   # VNC Web UI
+      - "5900:5900"   # VNC
+      - "8000:8000"   # MCP HTTP
+      - "8001:8001"   # RPyC API (mt5linux)
+    volumes:
+      - mt5_config:/config
+    environment:
+      - CUSTOM_USER=trader
+      - PASSWORD=change_me_pls
+
+volumes:
+  mt5_config:
