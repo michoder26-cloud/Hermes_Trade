@@ -108,12 +108,21 @@ Do NOT output any other text or markdown tags outside the raw JSON."""
 
 
 class NewsAnalyst:
-    """Analyzes fundamentals strictly focusing on major high-impact events like the Fed, rates, and yields."""
+    """Analyzes fundamentals using REAL-TIME news from RSS feeds (FXStreet, Investing.com, ForexLive)."""
 
     def __init__(self):
         self.model = Config.OPENROUTER_MODEL
 
     def analyze(self, news_text: str = "") -> Dict[str, Any]:
+        # Fetch real news if no text provided
+        if not news_text or news_text == "General macro conditions":
+            try:
+                from news_fetcher import fetch_news
+                news_text = fetch_news(max_items=15, max_age_hours=6)
+                logger.info("📰 Fetched real-time news for analysis")
+            except Exception as e:
+                logger.warning(f"⚠️ News fetch failed, using general macro: {e}")
+                news_text = "General macro conditions"
         if os.getenv("USE_MOCK_AI", "false").lower() == "true":
             return {
                 "fed_sentiment": "dovish",

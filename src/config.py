@@ -12,7 +12,7 @@ class Config:
     # ────────────────────────────────────────────────
     # AI Provider Configuration (Multi-Provider Support)
     # ────────────────────────────────────────────────
-    # Available providers: openrouter, ollama, mock
+    # Available providers: openrouter, ollama, ollama-cloud, mock
     AI_PROVIDER = os.getenv("AI_PROVIDER", "openrouter").lower()
 
     # OpenRouter (z.ai / openrouter.ai)
@@ -22,6 +22,10 @@ class Config:
     # Ollama (Local/Cloud)
     OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
     OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3")
+
+    # Ollama Cloud (ollama.com — OpenAI-compatible, hosted models)
+    OLLAMA_CLOUD_API_KEY = os.getenv("OLLAMA_CLOUD_API_KEY")
+    OLLAMA_CLOUD_MODEL = os.getenv("OLLAMA_CLOUD_MODEL", "glm-5.2")
 
     # Zhipu AI (GLM-5.2, chat.z.ai)
     ZHIPU_API_KEY = os.getenv("ZHIPU_API_KEY")
@@ -79,6 +83,9 @@ class Config:
         if provider == "ollama":
             # Ollama can be local or remote, validate later at runtime
             pass
+
+        if provider == "ollama-cloud" and not cls.OLLAMA_CLOUD_API_KEY:
+            raise ValueError("OLLAMA_CLOUD_API_KEY is required when using Ollama Cloud")
 
         return True
 

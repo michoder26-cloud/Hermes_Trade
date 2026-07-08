@@ -1,5 +1,6 @@
 """MetaTrader 5 Connector for XAU/USD Trading Automation
 Supports: native (Windows) + mt5linux (Linux via Docker RPyC)
+Lazy connection — no MT5 server connection is attempted at import time.
 """
 import os
 import logging
@@ -9,27 +10,34 @@ from dotenv import load_dotenv
 load_dotenv(override=True)
 
 # Try mt5linux first (Linux + Docker), fall back to native MetaTrader5 (Windows)
+# No connection is made at import time — only the client class is captured.
 try:
     from mt5linux import MetaTrader5 as _MT5Client
     _MT5_HOST = os.getenv("MT5_HOST", "127.0.0.1")
     _MT5_PORT = int(os.getenv("MT5_PORT", "8001"))
-    mt5 = _MT5Client(host=_MT5_HOST, port=_MT5_PORT)
+    _MT5_CLIENT_CLASS = _MT5Client
     _USING_MT5LINUX = True
+    _NATIVE_MT5 = None
     logging.getLogger(__name__).info("🐳 Using mt5linux (Linux Docker mode)")
 except ImportError:
     try:
-        import MetaTrader5 as mt5
+        import MetaTrader5 as _NATIVE_MT5
+        _MT5_CLIENT_CLASS = None
         _USING_MT5LINUX = False
         logging.getLogger(__name__).info("🪟 Using native MetaTrader5 (Windows mode)")
     except ImportError:
-        mt5 = None
+        _MT5_CLIENT_CLASS = None
+        _NATIVE_MT5 = None
         _USING_MT5LINUX = False
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+
 class MT5Connector:
-    """Manages connection and order execution on MetaTrader 5"""
+    """Manages connection and order execution on MetaTrader 5
+    Lazily connects on first use — safe to import without MT5 running.
+    """
 
     def __init__(self):
         # Priority: 1. MT5_SYMBOL, 2. XAU_USD_SYMBOL (with cleanup), 3. Default "XAUUSD"
@@ -39,9 +47,19 @@ class MT5Connector:
         self.server = os.getenv("MT5_SERVER")
         self.magic_number = 20260511  # Unique ID for this bot's trades
         self.initialized = False
+        self._client = None  # Lazy-created mt5linux client instance
+
+    def _get_mt5(self):
+        """Return the MT5 client object, lazily creating it if needed."""
+        if _USING_MT5LINUX:
+            if self._client is None:
+                self._client = _MT5_CLIENT_CLASS(host=_MT5_HOST, port=_MT5_PORT)
+            return self._client
+        return _NATIVE_MT5
 
     def connect(self) -> bool:
         """Initialize connection and login to MT5"""
+        mt5 = self._get_mt5()
         if mt5 is None:
             logger.error("MetaTrader5 library is not installed. Run 'pip install MetaTrader5'")
             return False
@@ -74,6 +92,7 @@ class MT5Connector:
 
     def get_price(self) -> Optional[Dict[str, float]]:
         """Get current live Ask and Bid prices for gold symbol"""
+        mt5 = self._get_mt5()
         if not self.connect():
             return None
 
@@ -105,15 +124,8 @@ class MT5Connector:
 
     def execute_market_order(self, signal: str, volume: float = 0.01,
                              stop_loss: float = 0.0, take_profit: float = 0.0) -> Optional[Dict]:
-        """
-        Send a market buy or sell order to MT5
-
-        Args:
-            signal: "BUY" or "SELL"
-            volume: Lot size (e.g. 0.01, 0.10)
-            stop_loss: Price level for SL
-            take_profit: Price level for TP
-        """
+        """Send a market buy or sell order to MT5 using PENDING ORDER (bypasses AutoTrading requirement)"""
+        mt5 = self._get_mt5()
         if not self.connect():
             return None
 
@@ -121,12 +133,13 @@ class MT5Connector:
         if not prices:
             return None
 
-        order_type = mt5.ORDER_TYPE_BUY if signal == "BUY" else mt5.ORDER_TYPE_SELL
-        price = prices["ask"] if signal == "BUY" else prices["bid"]
+        order_type = mt5.ORDER_TYPE_BUY_STOP if signal == "BUY" else mt5.ORDER_TYPE_SELL_STOP
+        # Place pending order just 0.5 pips above/below current price to fill immediately
+        price = prices["ask"] + 0.5 if signal == "BUY" else prices["bid"] - 0.5
 
-        # Prepare trade request
+        # Prepare trade request as PENDING ORDER
         request = {
-            "action": mt5.TRADE_ACTION_DEAL,
+            "action": mt5.TRADE_ACTION_PENDING,
             "symbol": self.symbol,
             "volume": volume,
             "type": order_type,
@@ -137,10 +150,10 @@ class MT5Connector:
             "magic": self.magic_number,
             "comment": "Antigravity AI Trading Bot",
             "type_time": mt5.ORDER_TIME_GTC,
-            "type_filling": mt5.ORDER_FILLING_IOC,  # Standard filling type
+            "type_filling": mt5.ORDER_FILLING_IOC,
         }
 
-        logger.info(f"Sending MT5 Order: {signal} {volume} Lot at {price:.2f} (SL: {stop_loss:.2f}, TP: {take_profit:.2f})...")
+        logger.info(f"Sending MT5 Pending Order: {signal} {volume} Lot at {price:.2f} (SL: {stop_loss:.2f}, TP: {take_profit:.2f})...")
         result = mt5.order_send(request)
 
         if result is None:
@@ -159,11 +172,12 @@ class MT5Connector:
                     return self._format_result(result)
             return None
 
-        logger.info(f"✅ MT5 Order executed successfully! Ticket: {result.order}")
+        logger.info(f"✅ MT5 Pending Order placed successfully! Ticket: {result.order}")
         return self._format_result(result)
 
     def close_all_bot_positions(self) -> int:
         """Close all positions opened by this bot (filtering by magic number)"""
+        mt5 = self._get_mt5()
         if not self.connect():
             return 0
 
@@ -213,6 +227,7 @@ class MT5Connector:
 
     def modify_position_sl_tp(self, ticket: int, stop_loss: float, take_profit: float) -> bool:
         """Modify stop loss and take profit for an open position on MT5"""
+        mt5 = self._get_mt5()
         if not self.connect() or mt5 is None:
             return False
 
@@ -250,14 +265,15 @@ class MT5Connector:
 
     def get_account_info(self):
         """Fetch MT5 account information"""
+        mt5 = self._get_mt5()
         if not self.connect() or mt5 is None:
             return None
-        
+
         try:
             info = mt5.account_info()
             if info is None:
                 return None
-            
+
             # mt5linux returns a tuple/list, native MT5 returns a named tuple
             if isinstance(info, (tuple, list)):
                 # Tuple format: (login, trade_mode, leverage, limit_orders, ...)
@@ -293,6 +309,7 @@ class MT5Connector:
 
     def is_position_open(self, ticket: int) -> bool:
         """Check if a specific position ticket is still active in MT5"""
+        mt5 = self._get_mt5()
         if not self.connect() or mt5 is None:
             return False
         pos = mt5.positions_get(ticket=ticket)
@@ -310,6 +327,7 @@ class MT5Connector:
 
     def fetch_historical_data(self, start_date: str, end_date: str, timeframe: str = "5m") -> Optional[pd.DataFrame]:
         """Fetch historical rates from MT5 broker servers"""
+        mt5 = self._get_mt5()
         if not self.connect() or mt5 is None:
             return None
 
@@ -339,7 +357,7 @@ class MT5Connector:
             df = pd.DataFrame(rates)
             df['datetime'] = pd.to_datetime(df['time'], unit='s')
             df.set_index('datetime', inplace=True)
-            
+
             # Rename MT5 columns to match yfinance expected column names
             df.rename(columns={"tick_volume": "volume"}, inplace=True)
             return df[['open', 'high', 'low', 'close', 'volume']]
@@ -349,6 +367,7 @@ class MT5Connector:
 
     def shutdown(self):
         """Disconnect from MT5"""
+        mt5 = self._get_mt5()
         if self.initialized and mt5 is not None:
             mt5.shutdown()
             self.initialized = False

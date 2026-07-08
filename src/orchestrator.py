@@ -66,22 +66,55 @@ class MasterOrchestrator:
 
         self.open_positions: List[Dict] = []
         self.last_trade_timestamp: Optional[str] = None
-        if self.mode == "LIVE":
+        if self.mode in ("LIVE", "PAPER"):
             self._load_live_positions()
             self._load_live_state()
 
         logger.info(f"Hierarchical Orchestrator initialized in {mode} mode")
 
     def _load_live_positions(self):
-        """Loads open live positions from live_positions.json"""
+        """Loads open live positions from live_positions.json AND syncs with MT5 real positions"""
         try:
             import json
+            # Load saved positions from file
+            saved_positions = []
             if os.path.exists("live_positions.json"):
                 with open("live_positions.json", "r", encoding="utf-8") as f:
-                    self.open_positions = json.load(f)
-                logger.info(f"💾 Loaded {len(self.open_positions)} active positions from live_positions.json")
+                    saved_positions = json.load(f)
+                logger.info(f"💾 Loaded {len(saved_positions)} positions from live_positions.json")
+            
+            # Sync with MT5 real positions
+            if self.mode in ("LIVE", "PAPER") and hasattr(self, 'mt5_connector'):
+                try:
+                    mt5 = self.mt5_connector._get_mt5()
+                    if mt5:
+                        real_positions = mt5.positions_get()
+                        if real_positions:
+                            saved_tickets = {p.get("ticket") for p in saved_positions}
+                            for rp in real_positions:
+                                if rp.ticket not in saved_tickets:
+                                    # New position from MT5 not in our file
+                                    saved_positions.append({
+                                        "ticket": rp.ticket,
+                                        "signal": "BUY" if rp.type == 0 else "SELL",
+                                        "entry_price": rp.price_open,
+                                        "stop_loss": rp.sl,
+                                        "take_profit": rp.tp,
+                                        "volume": rp.volume,
+                                        "timestamp": str(rp.time) if hasattr(rp, 'time') else "",
+                                        "trail_phase": "INITIAL",
+                                        "trail_highest": rp.price_open if rp.type == 0 else 0,
+                                        "trail_lowest": rp.price_open if rp.type == 1 else 999999,
+                                        "original_sl_distance": abs(rp.price_open - rp.sl) if rp.sl > 0 else 10.0,
+                                    })
+                                    logger.info(f"🔄 Synced MT5 position #{rp.ticket} to live_positions")
+                            logger.info(f"📊 MT5 has {len(real_positions)} real positions, tracking {len(saved_positions)} total")
+                except Exception as e:
+                    logger.warning(f"Could not sync MT5 positions: {e}")
+            
+            self.open_positions = saved_positions
         except Exception as e:
-            logger.error(f"Failed to load live_positions.json: {e}")
+            logger.error(f"Failed to load live_positions: {e}")
 
     def _save_live_positions(self):
         """Saves current open live positions to live_positions.json"""
@@ -188,7 +221,10 @@ class MasterOrchestrator:
                 return "HIGH_VOLATILITY"
 
         # 2. Liquidity / Volume check (only block if volume is extremely low)
+        # Skip volume=0 (incomplete candle from yfinance)
         volume = latest.get("volume", 1000)
+        if volume <= 0:
+            volume = recent_data["volume"].tail(20).mean()  # Use average as fallback
         avg_volume = recent_data["volume"].tail(20).mean()
         if avg_volume > 0 and (volume / avg_volume) < 0.15:
             return "LOW_LIQUIDITY"
@@ -373,14 +409,11 @@ class MasterOrchestrator:
         fib_levels = self._calculate_fibonacci_levels(daily_data)
         
         current_date_str = str(timestamp)[:10]
+        # 🛡️ Daily reset: clear trades_today at midnight
         if self.last_trade_date != current_date_str:
             self.trades_today = 0
             self.last_trade_date = current_date_str
-
-        # 🛡️ Boss Filter 1: Check Daily Trade Limit (Max 1 trade/day)
-        if self.trades_today >= 2:
-            logger.info(f"   ➜ Sniper Engine: Daily limit reached (2 trades max). Standing aside.")
-            return {"status": "SKIPPED", "reason": "DAILY_LIMIT_REACHED"}
+            logger.info(f"   🆕 New trading day! Reset trades_today to 0")
 
         # 🛡️ Boss Filter 2: Check Golden Hour Filter (UTC)
         check_time = timestamp
@@ -609,8 +642,28 @@ class MasterOrchestrator:
             "ceo": ceo_res
         }
 
-        # Validate minimum decision confidence (78% threshold for SMC setups)
-        if decision in ["BUY", "SELL"] and confidence >= 0.78:
+        # Validate minimum decision confidence (85% threshold for SMC setups)
+        if decision in ["BUY", "SELL"] and confidence >= 0.85:
+            # 🛑 Check max CONCURRENT open positions limit
+            max_positions = getattr(self.config, "MAX_OPEN_POSITIONS", 1)
+            if len(self.open_positions) >= max_positions:
+                logger.info(f"   🛑 Blocked: Max concurrent positions reached ({len(self.open_positions)}/{max_positions})")
+                analysis_record["trade_executed"] = False
+                self.analysis_history.append(analysis_record)
+                return analysis_record
+            
+            # 📈 Escalating confidence: each trade today requires +3% more confidence than the last
+            # Uses trades_today (counts ALL trades opened today, including closed ones)
+            # Resets daily at midnight
+            # Trade 1: 0.85, Trade 2: 0.88, Trade 3: 0.91, Trade 4: 0.94, etc.
+            if self.trades_today > 0:
+                required_confidence = 0.85 + (self.trades_today * 0.03)
+                if confidence < required_confidence:
+                    logger.info(f"   🛑 Blocked: Need {required_confidence:.2f} confidence for trade #{self.trades_today+1} today (got {confidence:.2f})")
+                    analysis_record["trade_executed"] = False
+                    self.analysis_history.append(analysis_record)
+                    return analysis_record
+                logger.info(f"   ✅ Escalating confidence passed: trade #{self.trades_today+1} today, required {required_confidence:.2f}, got {confidence:.2f}")
             # Determine precise execution price for SL/TP calculations (Ask for BUY, Bid for SELL in live trading)
             execution_price = row['close']
             if self.mode == "LIVE":
@@ -687,71 +740,83 @@ class MasterOrchestrator:
                 logger.info(f"   🔪 TIGHT SL OVERRIDE: SL={sl_distance:.2f} / TP={(sl_distance * 10):.2f} (1:10 R:R)")
 
             # Dynamic Risk-Based Position Sizing (Money Management)
-            if self.mode == "LIVE":
+            contract_size = 100.0  # Standard MT5 Gold Contract Size
+            
+            if self.mode in ("LIVE", "PAPER"):
                 acc_info = self.mt5_connector.get_account_info()
-                balance = acc_info.balance if acc_info is not None else 10000.0
+                balance = acc_info['balance'] if acc_info is not None else 10000.0
+                # 🛡️ Drawdown Guard for LIVE/PAPER: use MT5 equity vs balance
+                current_dd = 0.0
+                if acc_info is not None and 'equity' in acc_info:
+                    equity = acc_info['equity']
+                    if equity < balance:
+                        current_dd = (balance - equity) / balance
             else:
                 balance = self.backtester.current_balance
-                contract_size = 100.0  # Standard MT5 Gold Contract Size
-            
                 # 🛡️ Drawdown Guard: ลด risk อัตโนมัติเมื่อพอร์ตติดลบ
                 current_dd = 0.0
                 if hasattr(self.backtester, 'equity_curve') and len(self.backtester.equity_curve) > 0:
                     peak = max(self.backtester.equity_curve)
                     current_dd = (peak - balance) / peak if peak > 0 else 0.0
             
-                risk_percent = getattr(self.config, "POSITION_SIZE_PERCENT", 17.0)
-                if current_dd > 0.50:
-                    risk_percent = min(risk_percent, 5.0)
-                    logger.info(f"   🛡️ DD > 50%: Reducing risk to {risk_percent}%")
-                elif current_dd > 0.30:
-                    risk_percent = min(risk_percent, 10.0)
-                    logger.info(f"   🛡️ DD > 30%: Reducing risk to {risk_percent}%")
+            risk_percent = getattr(self.config, "POSITION_SIZE_PERCENT", 17.0)
+            if current_dd > 0.50:
+                risk_percent = min(risk_percent, 5.0)
+                logger.info(f"   🛡️ DD > 50%: Reducing risk to {risk_percent}%")
+            elif current_dd > 0.30:
+                risk_percent = min(risk_percent, 10.0)
+                logger.info(f"   🛡️ DD > 30%: Reducing risk to {risk_percent}%")
             
-                risk_amount = balance * (risk_percent / 100.0)
-                computed_lot = risk_amount / (sl_distance * contract_size)
-                lot_size = max(0.01, round(computed_lot, 2))
+            risk_amount = balance * (risk_percent / 100.0)
+            computed_lot = risk_amount / (sl_distance * contract_size)
+            lot_size = max(0.01, round(computed_lot, 2))
             
-                # Dynamic lot sizing — no hard cap, compounding เต็มที่
-                # Aggressive Scaling: Triple lot size if CEO is extremely confident OR if OVERRIDE_LOT_MULTIPLIER is present
-                ceo_confidence = ceo_res.get("confidence", 0.85)
-                if "[OVERRIDE_LOT_MULTIPLIER=3.0]" in reasoning:
-                    lot_size *= 3.0
-                    logger.info(f"   🔥 FIBO CIRCLE ALL-IN OVERRIDE DETECTED: Scaling Lot Size to {lot_size:.2f} (3x Risk!)")
-                elif ceo_confidence >= 0.95:
-                    lot_size *= 3.0  # Triple power
-                    logger.info(f"   🔥 ULTRA CONVICTION DETECTED ({ceo_confidence*100:.0f}%): Scaling Lot Size to {lot_size:.2f} (3x)")
-                elif ceo_confidence >= 0.90:
-                    lot_size *= 2.0  # Double power
-                    logger.info(f"   ⚡ HIGH CONVICTION DETECTED ({ceo_confidence*100:.0f}%): Scaling Lot Size to {lot_size:.2f} (2x)")
-                logger.warning(f"   ⚠️ WARNING: Balance (${balance:.2f}) is extremely low! Min risk/trade is ${actual_risk_usd:.2f} ({actual_risk_usd/balance*100:.1f}% of port). Recommend switching to a Cent Account.")
+            # Dynamic lot sizing — no hard cap, compounding เต็มที่
+            # Aggressive Scaling: Triple lot size if CEO is extremely confident OR if OVERRIDE_LOT_MULTIPLIER is present
+            ceo_confidence = ceo_res.get("confidence", 0.85)
+            if "[OVERRIDE_LOT_MULTIPLIER=3.0]" in reasoning:
+                lot_size *= 3.0
+                logger.info(f"   🔥 FIBO CIRCLE ALL-IN OVERRIDE DETECTED: Scaling Lot Size to {lot_size:.2f} (3x Risk!)")
+            elif ceo_confidence >= 0.95:
+                lot_size *= 3.0  # Triple power
+                logger.info(f"   🔥 ULTRA CONVICTION DETECTED ({ceo_confidence*100:.0f}%): Scaling Lot Size to {lot_size:.2f} (3x)")
+            elif ceo_confidence >= 0.90:
+                lot_size *= 2.0  # Double power
+                logger.info(f"   ⚡ HIGH CONVICTION DETECTED ({ceo_confidence*100:.0f}%): Scaling Lot Size to {lot_size:.2f} (2x)")
 
+            actual_risk_usd = sl_distance * lot_size * contract_size
             logger.info(f"   ➜ Executing {decision} | Sizing: {lot_size:.2f} | Risk per trade: ${actual_risk_usd:.2f} ({actual_risk_usd/balance*100:.1f}%) | SL: {sl_price:.2f} | TP: {tp_price:.2f}")
             
-            if self.mode == "LIVE":
-                logger.info(f"   ⚡ LIVE MODE: Signal generated — sending to Head Trader for MCP execution: {decision} {lot_size:.2f} Lot")
-                # Save signal to file for Head Trader to pick up and send via MCP
-                signal_data = {
-                    "timestamp": str(timestamp),
-                    "signal": decision,
-                    "volume": lot_size,
-                    "price": row['close'],
-                    "stop_loss": sl_price,
-                    "take_profit": tp_price,
-                    "confidence": confidence,
-                    "regime": regime,
-                    "reasoning": reasoning,
-                    "quant_summary": quant_res.get('technical_summary', 'N/A'),
-                    "news_summary": news_res.get('fundamental_bias', 'N/A'),
-                    "bull_argument": getattr(bull_res, 'reasoning', 'N/A'),
-                    "bear_argument": getattr(bear_res, 'reasoning', 'N/A'),
-                    "ceo_reasoning": reasoning
-                }
-                import json
-                with open("pending_trade_signal.json", "w", encoding="utf-8") as f:
-                    json.dump(signal_data, f, indent=2, default=str)
-                logger.info(f"   ✅ Signal saved to pending_trade_signal.json — waiting for Head Trader to execute via MCP")
-                trade_executed = True  # Signal is ready, Head Trader will execute
+            if self.mode in ("LIVE", "PAPER"):
+                logger.info(f"   ⚡ {self.mode} MODE: Executing trade via MT5: {decision} {lot_size:.2f} Lot")
+                # Execute trade directly via MT5 connector
+                result = self.mt5_connector.execute_market_order(
+                    signal=decision,
+                    volume=lot_size,
+                    stop_loss=sl_price,
+                    take_profit=tp_price
+                )
+                trade_executed = result is not None
+                if trade_executed:
+                    ticket = result.get('ticket', 'N/A')
+                    logger.info(f"   ✅ Trade executed successfully on MT5! Ticket: {ticket}")
+                    # Add to open_positions so trailing stop can track it
+                    self.open_positions.append({
+                        "ticket": ticket,
+                        "signal": decision,
+                        "entry_price": row['close'],
+                        "stop_loss": sl_price,
+                        "take_profit": tp_price,
+                        "volume": lot_size,
+                        "timestamp": str(timestamp),
+                        "trail_phase": "INITIAL",
+                        "trail_highest": row['close'] if decision == "BUY" else 0,
+                        "trail_lowest": row['close'] if decision == "SELL" else 999999,
+                        "original_sl_distance": sl_distance,
+                    })
+                    self._save_live_positions()
+                else:
+                    logger.error(f"   ❌ Trade execution failed on MT5!")
             else:
                 # Determine adaptive trailing stop parameters based on market regime
                 t_trigger = 0.0
@@ -911,11 +976,11 @@ class MasterOrchestrator:
             rsi_val = m15_row.get('rsi', 50.0)
             if rsi_val < 30 and regime != "TRENDING":
                 decision = "BUY"
-                confidence = 0.78
+                confidence = 0.85
                 logger.info(f"   ➜ M15 Mean Reversion BUY: RSI {rsi_val:.1f} < 30 (oversold)")
             elif rsi_val > 70 and regime != "TRENDING":
                 decision = "SELL"
-                confidence = 0.78
+                confidence = 0.85
                 logger.info(f"   ➜ M15 Mean Reversion SELL: RSI {rsi_val:.1f} > 70 (overbought)")
         
         if decision in ["BUY", "SELL"] and confidence >= 0.75:
@@ -934,15 +999,18 @@ class MasterOrchestrator:
                 sl_price = m15_row['close'] + sl_distance
                 tp_price = m15_row['close'] - tp_distance
             
-            balance = self.backtester.current_balance
-            contract_size = 100.0
+            if self.mode in ("LIVE", "PAPER"):
+                acc_info = self.mt5_connector.get_account_info()
+                balance = acc_info['balance'] if acc_info is not None else 10000.0
+                current_dd = 0.0
+            else:
+                balance = self.backtester.current_balance
+                current_dd = 0.0
+                if hasattr(self.backtester, 'equity_curve') and len(self.backtester.equity_curve) > 0:
+                    peak = max(self.backtester.equity_curve)
+                    current_dd = (peak - balance) / peak if peak > 0 else 0.0
             
-            # 🛡️ Drawdown Guard: ลด risk อัตโนมัติเมื่อพอร์ตติดลบ
-            current_dd = 0.0
-            if hasattr(self.backtester, 'equity_curve') and len(self.backtester.equity_curve) > 0:
-                peak = max(self.backtester.equity_curve)
-                current_dd = (peak - balance) / peak if peak > 0 else 0.0
-            
+            contract_size = 100.0  # Standard MT5 Gold Contract Size
             risk_percent = getattr(self.config, "POSITION_SIZE_PERCENT", 17.0)
             if current_dd > 0.50:
                 risk_percent = min(risk_percent, 5.0)
@@ -958,17 +1026,46 @@ class MasterOrchestrator:
             actual_risk_usd = sl_distance * lot_size * contract_size
             logger.info(f"   ➜ M15 Executing {decision} | Size: {lot_size:.2f} | Risk: ${actual_risk_usd:.2f} | SL: {sl_price:.2f} | TP: {tp_price:.2f}")
             
-            trade_executed = self.backtester.execute_trade(
-                timestamp=str(m15_ts),
-                price=m15_row['close'],
-                signal=decision,
-                position_size=lot_size,
-                stop_loss=sl_price,
-                take_profit=tp_price,
-                trailing_trigger=0.0,
-                trailing_lock=0.0,
-                original_sl_distance=sl_distance
-            )
+            if self.mode in ("LIVE", "PAPER"):
+                result = self.mt5_connector.execute_market_order(
+                    signal=decision,
+                    volume=lot_size,
+                    stop_loss=sl_price,
+                    take_profit=tp_price
+                )
+                trade_executed = result is not None
+                if trade_executed:
+                    ticket = result.get('ticket', 'N/A')
+                    logger.info(f"   ✅ M15 Trade executed on MT5! Ticket: {ticket}")
+                    # Add to open_positions so trailing stop can track it
+                    self.open_positions.append({
+                        "ticket": ticket,
+                        "signal": decision,
+                        "entry_price": m15_row['close'],
+                        "stop_loss": sl_price,
+                        "take_profit": tp_price,
+                        "volume": lot_size,
+                        "timestamp": str(m15_ts),
+                        "trail_phase": "INITIAL",
+                        "trail_highest": m15_row['close'] if decision == "BUY" else 0,
+                        "trail_lowest": m15_row['close'] if decision == "SELL" else 999999,
+                        "original_sl_distance": sl_distance,
+                    })
+                    self._save_live_positions()
+                else:
+                    logger.error(f"   ❌ M15 Trade execution failed on MT5!")
+            else:
+                trade_executed = self.backtester.execute_trade(
+                    timestamp=str(m15_ts),
+                    price=m15_row['close'],
+                    signal=decision,
+                    position_size=lot_size,
+                    stop_loss=sl_price,
+                    take_profit=tp_price,
+                    trailing_trigger=0.0,
+                    trailing_lock=0.0,
+                    original_sl_distance=sl_distance
+                )
             
             if trade_executed:
                 self.trades_today += 1
@@ -1068,6 +1165,12 @@ class MasterOrchestrator:
 
                 now = datetime.now()
                 
+                # 🪙 Token Saver: Skip analysis when position is open — wait for it to close
+                if self.open_positions:
+                    logger.debug(f"📊 Position open ({len(self.open_positions)}), skipping analysis to save tokens")
+                    time.sleep(10)
+                    continue
+                
                 # Check if it is time to run market analysis
                 if last_analysis_time is None or (now - last_analysis_time).total_seconds() >= interval_minutes * 60:
                     logger.info(f"⏰ Time to analyze market. Last analysis: {last_analysis_time}")
@@ -1157,9 +1260,9 @@ Trade Details:
 - Entry Price: ${pos['entry_price']:.2f}
 - Exit Price: ${exit_price:.2f}
 - TP Target: ${pos['take_profit']:.2f} | SL Target: ${pos['stop_loss']:.2f}
-- Lot Size: {pos['lot_size']:.2f} | Net P&L: ${pnl_usd:.2f}
+- Lot Size: {pos.get('lot_size', pos.get('volume', 0.01)):.2f} | Net P&L: ${pnl_usd:.2f}
 - Closed Reason: {close_reason} (SL means Hit Stop Loss, TP means Hit Take Profit, BREAKEVEN means Hit Breakeven/Entry price, MANUAL_CLOSE means closed manually by client or expert)
-- Original Consensus Reasoning: {pos['ceo_reasoning']}
+- Original Consensus Reasoning: {pos.get('ceo_reasoning', 'N/A')}
 
 Write a concise reflection in Thai (2-3 sentences) explaining the market dynamics, whether the SL/TP logic was sound, and the lesson we should register in our memory to prevent future losses or repeat wins. Keep it professional, using polite assistant tone (ค่ะ/ครับ)."""
         
@@ -1179,7 +1282,7 @@ Write a concise reflection in Thai (2-3 sentences) explaining the market dynamic
             return
 
         still_open = []
-        from mt5_connector import mt5 as _mt5
+        _mt5 = self.mt5_connector._get_mt5()  # Use mt5linux client from connector
 
         for pos in self.open_positions:
             ticket = pos.get("ticket")

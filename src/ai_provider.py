@@ -42,13 +42,15 @@ def call_ai_api(
         return _call_mock_ai(prompt)
     elif provider == "ollama":
         return _call_ollama(prompt, model, max_tokens)
+    elif provider == "ollama-cloud":
+        return _call_ollama_cloud(prompt, model, max_tokens)
     elif provider == "zhipu":
         return _call_zhipu(prompt, model, max_tokens)
     elif provider == "openrouter":
         return _call_openrouter(prompt, model, max_tokens)
     else:
         raise ValueError(f"Unknown AI provider: {provider}. "
-                        f"Supported: openrouter, zhipu, ollama, mock")
+                        f"Supported: openrouter, zhipu, ollama, ollama-cloud, mock")
 
 
 # ─────────────────────────────────────────────────────────────
@@ -151,6 +153,75 @@ def _call_ollama(
         raise ValueError(
             f"Cannot connect to Ollama at {base_url}. "
             f"Make sure Ollama is running: 'ollama serve'"
+        )
+
+
+# ─────────────────────────────────────────────────────────────
+# 2b. OLLAMA CLOUD (ollama.com/v1 — OpenAI-compatible)
+# ─────────────────────────────────────────────────────────────
+
+def _call_ollama_cloud(
+    prompt: str,
+    model: str = None,
+    max_tokens: int = 4000
+) -> Dict[str, Any]:
+    """
+    Call Ollama Cloud API (ollama.com) — OpenAI-compatible endpoint.
+
+    Setup:
+    1. Get API key at https://ollama.com/settings
+    2. Set OLLAMA_CLOUD_API_KEY in .env
+    3. Set AI_PROVIDER=ollama-cloud
+    4. Set OLLAMA_CLOUD_MODEL=glm-5.2 (or any model from ollama.com/v1/models)
+
+    Available GLM models: glm-5.2, glm-5.1, glm-5, glm-4.7
+    GLM 5.2 is a reasoning model — uses reasoning_effort="none" for direct responses.
+    """
+    api_key = os.getenv("OLLAMA_CLOUD_API_KEY", "")
+    if not api_key:
+        raise ValueError(
+            "OLLAMA_CLOUD_API_KEY is not configured. "
+            "Get your key at https://ollama.com/settings"
+        )
+
+    model = model or os.getenv("OLLAMA_CLOUD_MODEL", "glm-5.2")
+
+    logger.info(f"☁️ Calling Ollama Cloud: {model}")
+
+    url = "https://ollama.com/v1/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json"
+    }
+
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "temperature": 0.2,
+        # GLM 5.2 is a reasoning model — disable reasoning for direct responses
+        "reasoning_effort": "none"
+    }
+
+    try:
+        resp = requests.post(url, json=payload, headers=headers, timeout=180)
+        if resp.status_code == 200:
+            data = resp.json()
+            content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+            if not content:
+                # Fallback: try reasoning field (for reasoning models)
+                reasoning = data.get("choices", [{}])[0].get("message", {}).get("reasoning", "")
+                if reasoning:
+                    logger.warning("Model returned reasoning but no content — using reasoning as content")
+                    content = reasoning
+            return _parse_ai_response(content)
+        else:
+            error_msg = resp.json().get("error", {}).get("message", resp.text)
+            raise ValueError(f"Ollama Cloud error: {resp.status_code} - {error_msg}")
+    except requests.exceptions.ConnectionError:
+        raise ValueError(
+            f"Cannot connect to Ollama Cloud at {url}. "
+            f"Check your internet connection."
         )
 
 
