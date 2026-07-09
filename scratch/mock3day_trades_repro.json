@@ -1,0 +1,42 @@
+[
+  {
+    "entry_time": "2026-06-02 09:00:00",
+    "exit_time": "2026-06-02 10:00:00-04:00",
+    "entry_price": 4518.97,
+    "exit_price": 4526.568571428572,
+    "signal": "SELL",
+    "position_size": 2.24,
+    "stop_loss": 4526.568571428572,
+    "take_profit": 4496.174285714285,
+    "profit_loss": -1702.0800000000456,
+    "profit_loss_pct": -0.1681483043386354,
+    "status": "CLOSED",
+    "trailed": false,
+    "trailing_trigger": 0.0,
+    "trailing_lock": 0.0,
+    "trail_phase": "INITIAL",
+    "trail_highest": 0.0,
+    "trail_lowest": 4519.39990234375,
+    "original_sl_distance": 7.598571428571502
+  },
+  {
+    "entry_time": "2026-06-02 18:00:00",
+    "exit_time": "2026-06-02 19:00:00-04:00",
+    "entry_price": 4503.38,
+    "exit_price": 4505.38,
+    "signal": "BUY",
+    "position_size": 1.54,
+    "stop_loss": 4505.38,
+    "take_profit": 4530.907142857142,
+    "profit_loss": 308.0,
+    "profit_loss_pct": 0.04441108678370468,
+    "status": "CLOSED",
+    "trailed": true,
+    "trailing_trigger": 0.0,
+    "trailing_lock": 0.0,
+    "trail_phase": "BREAKEVEN",
+    "trail_highest": 4517.60009765625,
+    "trail_lowest": 999999.0,
+    "original_sl_distance": 9.175714285714223
+  }
+]

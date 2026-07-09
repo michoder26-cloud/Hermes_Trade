@@ -1,0 +1,36 @@
+Total H1 bars: 11812
+Profiling window: 500 bars
+
+2000 bars took 0.01s -> projected full 11812 bars: 0s
+Trades: 0
+
+Top 20 hot spots:
+         22241 function calls (22235 primitive calls) in 0.006 seconds
+
+   Ordered by: cumulative time
+   List reduced from 127 to 20 due to restriction <20>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+        1    0.000    0.000    0.006    0.006 /home/tktf/Claw_Trade/scratch/compare_old_vs_new.py:446(run)
+     1018    0.000    0.000    0.005    0.000 /home/tktf/Claw_Trade/venv/lib/python3.11/site-packages/pandas/core/indexes/base.py:5384(__getitem__)
+     1002    0.001    0.000    0.004    0.000 /home/tktf/Claw_Trade/venv/lib/python3.11/site-packages/pandas/core/arrays/datetimelike.py:385(__getitem__)
+      500    0.000    0.000    0.003    0.000 /home/tktf/Claw_Trade/scratch/compare_old_vs_new.py:263(analyze_at)
+     1018    0.000    0.000    0.002    0.000 /home/tktf/Claw_Trade/venv/lib/python3.11/site-packages/pandas/core/arrays/_mixins.py:287(__getitem__)
+     1002    0.001    0.000    0.002    0.000 /home/tktf/Claw_Trade/venv/lib/python3.11/site-packages/pandas/core/arrays/datetimes.py:562(_box_func)
+     1002    0.000    0.000    0.001    0.000 /home/tktf/.local/share/uv/python/cpython-3.11.15-linux-x86_64-gnu/lib/python3.11/typing.py:373(inner)
+     1002    0.001    0.000    0.001    0.000 /home/tktf/.local/share/uv/python/cpython-3.11.15-linux-x86_64-gnu/lib/python3.11/typing.py:1695(__hash__)
+     3006    0.000    0.000    0.001    0.000 /home/tktf/.local/share/uv/python/cpython-3.11.15-linux-x86_64-gnu/lib/python3.11/typing.py:925(__hash__)
+        1    0.000    0.000    0.001    0.001 /home/tktf/Claw_Trade/scratch/compare_old_vs_new.py:208(__init__)
+     1002    0.000    0.000    0.000    0.000 {method 'view' of 'numpy.generic' objects}
+     1006    0.000    0.000    0.000    0.000 /home/tktf/Claw_Trade/venv/lib/python3.11/site-packages/pandas/core/arrays/datetimes.py:593(tz)
+       16    0.000    0.000    0.000    0.000 /home/tktf/Claw_Trade/venv/lib/python3.11/site-packages/pandas/core/frame.py:4337(__getitem__)
+       16    0.000    0.000    0.000    0.000 /home/tktf/Claw_Trade/venv/lib/python3.11/site-packages/pandas/core/frame.py:4966(_get_item)
+       16    0.000    0.000    0.000    0.000 /home/tktf/Claw_Trade/venv/lib/python3.11/site-packages/pandas/core/frame.py:4292(_ixs)
+     4041    0.000    0.000    0.000    0.000 {built-in method builtins.hash}
+      500    0.000    0.000    0.000    0.000 /home/tktf/Claw_Trade/scratch/compare_old_vs_new.py:239(_window)
+       16    0.000    0.000    0.000    0.000 /home/tktf/Claw_Trade/venv/lib/python3.11/site-packages/pandas/core/frame.py:4954(_box_col_values)
+     1018    0.000    0.000    0.000    0.000 /home/tktf/Claw_Trade/venv/lib/python3.11/site-packages/pandas/core/common.py:161(cast_scalar_indexer)
+        1    0.000    0.000    0.000    0.000 /home/tktf/Claw_Trade/venv/lib/python3.11/site-packages/pandas/core/indexes/extension.py:95(method)
+
+
+

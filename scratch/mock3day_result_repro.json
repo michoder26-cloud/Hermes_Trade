@@ -1,0 +1,14 @@
+{
+  "label": "Mock AI (3-day, repro)",
+  "start": "2026-06-01",
+  "end": "2026-06-03",
+  "sample_every_n": 8,
+  "candles": 46,
+  "total_trades": 2,
+  "winning_trades": 1,
+  "losing_trades": 1,
+  "win_rate_pct": 50.0,
+  "net_profit": -1394.08,
+  "final_balance": 8605.92,
+  "elapsed_seconds": 0.61
+}

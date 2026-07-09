@@ -365,13 +365,8 @@ class MasterOrchestrator:
         return "neutral"
 
     def is_golden_hour(self, current_time: datetime) -> bool:
-        """Golden Hours: 01:00 - 22:00 UTC (only excludes Asian dead zone 23:00-00:59)"""
-        if getattr(self, "interval", "1h") == "1d":
-            return True
-        hour = current_time.hour
-        if 1 <= hour <= 22:
-            return True
-        return False
+        """24/7 Trading — No time restrictions"""
+        return True
 
     def analyze_at_timestamp(self, timestamp: pd.Timestamp, row: pd.Series) -> Dict:
         """Runs the complete hierarchical 5-Agent pipeline at a given timestamp"""
@@ -696,19 +691,21 @@ class MasterOrchestrator:
                 sl_distance = max(atr_value * atr_multiplier, min_sl)  # Minimum USD SL from config
                 tp_distance = sl_distance * rr
 
-                # Adjust SL to sit behind structure level
+                # Adjust SL to sit behind structure level (capped at 2x ATR to prevent oversized SL)
                 if decision == "BUY":
                     structure_sl = local_support - 2.0  # 2 USD below key support
                     raw_sl = execution_price - sl_distance
                     sl_price = min(raw_sl, structure_sl) if structure_sl < execution_price else raw_sl
-                    sl_distance = execution_price - sl_price  # Recalculate actual SL distance
+                    sl_distance = min(execution_price - sl_price, atr_value * atr_multiplier * 2)  # Cap at 2x ATR
+                    sl_price = execution_price - sl_distance
                     tp_distance = sl_distance * rr
                     tp_price = execution_price + tp_distance
                 else:
                     structure_sl = local_resistance + 2.0  # 2 USD above key resistance
                     raw_sl = execution_price + sl_distance
                     sl_price = max(raw_sl, structure_sl) if structure_sl > execution_price else raw_sl
-                    sl_distance = sl_price - execution_price
+                    sl_distance = min(sl_price - execution_price, atr_value * atr_multiplier * 2)  # Cap at 2x ATR
+                    sl_price = execution_price + sl_distance
                     tp_distance = sl_distance * rr
                     tp_price = execution_price - tp_distance
 

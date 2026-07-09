@@ -1,0 +1,22 @@
+{
+  "label": "Mock AI (3-day)",
+  "start": "2026-06-01",
+  "end": "2026-06-03",
+  "sample_every_n": 8,
+  "candles": 46,
+  "estimated_analyses": 6,
+  "total_trades": 2,
+  "winning_trades": 0,
+  "losing_trades": 2,
+  "win_rate_pct": 0.0,
+  "net_profit": -3115.14,
+  "return_pct": -31.15,
+  "gross_profit": 0.0,
+  "gross_loss": 3115.14,
+  "profit_factor": 0.0,
+  "max_drawdown_pct": -31.15,
+  "avg_profit_per_trade": -1557.57,
+  "sharpe_ratio": -65227.2,
+  "final_balance": 6884.86,
+  "elapsed_seconds": 0.8
+}
