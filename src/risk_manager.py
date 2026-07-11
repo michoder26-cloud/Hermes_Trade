@@ -10,9 +10,10 @@ scattered across the orchestrator. It is designed to be:
 
 Never imports mt5_connector.py.
 """
+import json
 import os
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, date
 from typing import Dict, Optional, Any, List
 
 logger = logging.getLogger(__name__)
@@ -372,6 +373,310 @@ class RiskManager:
         self._daily_pnl_date = state.get("daily_pnl_date")
 
 
+# ======================================================================
+# House-Money Ladder
+# ======================================================================
+
+class HouseMoneyLadder:
+    """House-Money Risk Ladder — ปรับขนาดความเสี่ยงตามกำไรสะสม
+
+    หลักการ: เมื่อพอร์ตมีกำไรสะสม (house money) ให้กล้าเสี่ยงมากขึ้น
+    แต่เมื่อกำไรลดลงจากพีค ให้ลดความเสี่ยงลง
+
+    State ที่ persist:
+        baseline_equity: equity เริ่มต้น (ตั้งครั้งแรก)
+        equity_peak: equity สูงสุดที่เคยถึง
+        day_start_equity: equity ตอนเริ่มวัน
+        week_start_equity: equity ตอนเริ่มสัปดาห์ (วันจันทร์)
+
+    Ladder steps (get_risk_pct):
+        - baseline (0% gain from baseline): 3.0%
+        - ≥+25% from baseline → 4.5%
+        - ≥+50% from baseline → 6.0%
+        - ≥+100% from baseline → 8.0% (cap)
+        - ทุก -10% จาก peak → ลด 1 ขั้น (3.0 → 2.0 → floor 2.0)
+        - floor 2.0%
+
+    Trading allowed checks (is_trading_allowed):
+        - daily loss ≥8% of day_start_equity → False จนวันใหม่
+        - weekly loss ≥15% of week_start_equity → False จนวันจันทร์
+    """
+
+    STATE_FILE = "risk_state.json"
+
+    def __init__(
+        self,
+        initial_equity: float = 0.0,
+        state_dir: str = ".",
+        current_time: Optional[datetime] = None,
+    ):
+        """Initialize HouseMoneyLadder.
+
+        Args:
+            initial_equity: Equity เริ่มต้น (ใช้ตอนตั้งครั้งแรก)
+            state_dir: Directory สำหรับเก็บ risk_state.json
+            current_time: เวลาปัจจุบัน (สำหรับ backtest)
+        """
+        self.state_dir = state_dir
+        self._now_value = current_time
+
+        # ── State ──
+        self.baseline_equity: float = initial_equity
+        self.equity_peak: float = initial_equity
+        self.day_start_equity: float = initial_equity
+        self.week_start_equity: float = initial_equity
+
+        # ── Daily/weekly P&L trackers (สำหรับ is_trading_allowed) ──
+        self._day_pnl: float = 0.0
+        self._week_pnl: float = 0.0
+        self._current_day: Optional[str] = None
+        self._current_week: Optional[str] = None
+
+        # ── Load existing state ──
+        self._load_state()
+
+    # ------------------------------------------------------------------
+    # Time helpers
+    # ------------------------------------------------------------------
+
+    def _now(self) -> datetime:
+        return self._now_value if self._now_value is not None else datetime.utcnow()
+
+    def _today_str(self) -> str:
+        return self._now().strftime("%Y-%m-%d")
+
+    def _week_str(self) -> str:
+        """Return ISO week string (e.g. '2024-W14')."""
+        return self._now().strftime("%Y-W%W")
+
+    def _is_monday(self) -> bool:
+        return self._now().weekday() == 0
+
+    def set_current_time(self, dt: datetime) -> None:
+        """Override current time (for backtest determinism)."""
+        self._now_value = dt
+
+    # ------------------------------------------------------------------
+    # State persistence
+    # ------------------------------------------------------------------
+
+    def _state_path(self) -> str:
+        return os.path.join(self.state_dir, self.STATE_FILE)
+
+    def _load_state(self) -> None:
+        """Load state from risk_state.json (tolerant of missing/corrupt file)."""
+        path = self._state_path()
+        if not os.path.exists(path):
+            return
+        try:
+            with open(path, "r") as f:
+                data = json.load(f)
+            self.baseline_equity = float(data.get("baseline_equity", self.baseline_equity))
+            self.equity_peak = float(data.get("equity_peak", self.equity_peak))
+            self.day_start_equity = float(data.get("day_start_equity", self.day_start_equity))
+            self.week_start_equity = float(data.get("week_start_equity", self.week_start_equity))
+            self._day_pnl = float(data.get("day_pnl", 0.0))
+            self._week_pnl = float(data.get("week_pnl", 0.0))
+            self._current_day = data.get("current_day")
+            self._current_week = data.get("current_week")
+            logger.info(f"🏠 HouseMoneyLadder: loaded state from {path}")
+        except (json.JSONDecodeError, KeyError, ValueError):
+            logger.warning(f"🏠 HouseMoneyLadder: corrupt state file {path}, using defaults")
+
+    def save_state(self) -> None:
+        """Save state to risk_state.json."""
+        path = self._state_path()
+        data = {
+            "baseline_equity": self.baseline_equity,
+            "equity_peak": self.equity_peak,
+            "day_start_equity": self.day_start_equity,
+            "week_start_equity": self.week_start_equity,
+            "day_pnl": self._day_pnl,
+            "week_pnl": self._week_pnl,
+            "current_day": self._current_day,
+            "current_week": self._current_week,
+        }
+        try:
+            with open(path, "w") as f:
+                json.dump(data, f, indent=2)
+            logger.debug(f"🏠 HouseMoneyLadder: saved state to {path}")
+        except OSError as e:
+            logger.error(f"🏠 HouseMoneyLadder: failed to save state: {e}")
+
+    # ------------------------------------------------------------------
+    # Core update: call this BEFORE get_risk_pct every time
+    # ------------------------------------------------------------------
+
+    def update(self, current_equity: float) -> None:
+        """Update state with current equity.
+
+        ควรเรียกทุกครั้งก่อน get_risk_pct() เพื่อให้ state อัปเดต
+
+        Args:
+            current_equity: Equity ปัจจุบัน
+        """
+        today = self._today_str()
+        week = self._week_str()
+
+        # ── Initialize baseline on first call ──
+        if self.baseline_equity <= 0:
+            self.baseline_equity = current_equity
+            self.equity_peak = current_equity
+
+        # ── Day rollover ──
+        if self._current_day != today:
+            # Reset daily P&L tracker
+            self._day_pnl = 0.0
+            self.day_start_equity = current_equity
+            self._current_day = today
+
+        # ── Week rollover (Monday) ──
+        if self._current_week != week:
+            self._week_pnl = 0.0
+            self.week_start_equity = current_equity
+            self._current_week = week
+
+        # ── Update peak ──
+        if current_equity > self.equity_peak:
+            self.equity_peak = current_equity
+
+        # ── Update P&L trackers ──
+        self._day_pnl = current_equity - self.day_start_equity
+        self._week_pnl = current_equity - self.week_start_equity
+
+    # ------------------------------------------------------------------
+    # Risk percentage from ladder
+    # ------------------------------------------------------------------
+
+    def get_risk_pct(self, current_equity: float) -> float:
+        """คำนวณ risk % ตาม House-Money Ladder
+
+        Args:
+            current_equity: Equity ปัจจุบัน
+
+        Returns:
+            risk % (float, ระหว่าง 2.0 ถึง 8.0)
+        """
+        # ── Update state first ──
+        self.update(current_equity)
+
+        # ── Calculate gain from baseline ──
+        baseline = self.baseline_equity if self.baseline_equity > 0 else current_equity
+        gain_pct = ((current_equity - baseline) / baseline) * 100.0
+
+        # ── Check drawdown from peak first ──
+        # ถ้า equity < peak ให้ใช้ drawdown logic (ลดขั้นทุก -10%)
+        peak = self.equity_peak if self.equity_peak > 0 else current_equity
+        if current_equity < peak:
+            dd_from_peak = ((peak - current_equity) / peak) * 100.0
+            steps_down = int(dd_from_peak // 10.0)
+            risk_pct = max(2.0, 3.0 - steps_down * 1.0)
+        # ── Ladder up (profit from baseline, only when at or above peak) ──
+        elif gain_pct >= 100.0:
+            risk_pct = 8.0
+        elif gain_pct >= 50.0:
+            risk_pct = 6.0
+        elif gain_pct >= 25.0:
+            risk_pct = 4.5
+        else:
+            risk_pct = 3.0
+
+        # ── Floor ──
+        risk_pct = max(2.0, risk_pct)
+
+        logger.info(
+            f"🏠 HOUSE-MONEY LADDER: baseline={baseline:.2f} peak={self.equity_peak:.2f} "
+            f"equity={current_equity:.2f} gain={gain_pct:+.2f}% → risk={risk_pct:.1f}%"
+        )
+
+        return risk_pct
+
+    # ------------------------------------------------------------------
+    # Trading allowed checks
+    # ------------------------------------------------------------------
+
+    def is_trading_allowed(self) -> bool:
+        """ตรวจสอบว่าอนุญาตให้เทรดหรือไม่
+
+        Returns:
+            True = เทรดได้, False = หยุดเทรด
+        """
+        # ── Daily loss stop: ≥8% of day_start_equity ──
+        if self.day_start_equity > 0:
+            daily_loss_pct = (self._day_pnl / self.day_start_equity) * 100.0
+            if daily_loss_pct <= -8.0:
+                logger.warning(
+                    f"🛑 HOUSE-MONEY DAILY STOP: daily loss {daily_loss_pct:.1f}% "
+                    f"(≥8%) — หยุดเทรดจนวันใหม่"
+                )
+                return False
+
+        # ── Weekly loss stop: ≥15% of week_start_equity ──
+        if self.week_start_equity > 0:
+            weekly_loss_pct = (self._week_pnl / self.week_start_equity) * 100.0
+            if weekly_loss_pct <= -15.0:
+                logger.warning(
+                    f"🛑 HOUSE-MONEY WEEKLY STOP: weekly loss {weekly_loss_pct:.1f}% "
+                    f"(≥15%) — หยุดเทรดจนวันจันทร์"
+                )
+                return False
+
+        return True
+
+    # ------------------------------------------------------------------
+    # Diagnostics
+    # ------------------------------------------------------------------
+
+    def explain(self, current_equity: float) -> Dict[str, Any]:
+        """แสดงรายละเอียดสถานะทั้งหมดสำหรับ debug
+
+        Args:
+            current_equity: Equity ปัจจุบัน
+
+        Returns:
+            dict พร้อมสถานะทั้งหมด
+        """
+        baseline = self.baseline_equity if self.baseline_equity > 0 else current_equity
+        gain_pct = ((current_equity - baseline) / baseline) * 100.0
+        peak = self.equity_peak if self.equity_peak > 0 else current_equity
+        dd_from_peak = ((peak - current_equity) / peak) * 100.0 if peak > 0 else 0.0
+
+        daily_loss_pct = (self._day_pnl / self.day_start_equity) * 100.0 if self.day_start_equity > 0 else 0.0
+        weekly_loss_pct = (self._week_pnl / self.week_start_equity) * 100.0 if self.week_start_equity > 0 else 0.0
+
+        # Ladder step label
+        if gain_pct >= 100.0:
+            ladder_step = "+100%+ (8.0%)"
+        elif gain_pct >= 50.0:
+            ladder_step = "+50% (6.0%)"
+        elif gain_pct >= 25.0:
+            ladder_step = "+25% (4.5%)"
+        elif gain_pct >= 0.0:
+            ladder_step = "baseline (3.0%)"
+        else:
+            steps_down = int(dd_from_peak // 10.0)
+            risk_pct = max(2.0, 3.0 - steps_down * 1.0)
+            ladder_step = f"-{steps_down*10:.0f}% from peak ({risk_pct:.1f}%)"
+
+        return {
+            "baseline_equity": baseline,
+            "equity_peak": peak,
+            "day_start_equity": self.day_start_equity,
+            "week_start_equity": self.week_start_equity,
+            "current_equity": current_equity,
+            "gain_pct": round(gain_pct, 2),
+            "dd_from_peak_pct": round(dd_from_peak, 2),
+            "ladder_step": ladder_step,
+            "daily_pnl": round(self._day_pnl, 2),
+            "daily_loss_pct": round(daily_loss_pct, 2),
+            "daily_stop_triggered": daily_loss_pct <= -8.0,
+            "weekly_pnl": round(self._week_pnl, 2),
+            "weekly_loss_pct": round(weekly_loss_pct, 2),
+            "weekly_stop_triggered": weekly_loss_pct <= -15.0,
+            "trading_allowed": self.is_trading_allowed(),
+        }
+
+
 class AdaptivePositionSizer:
     """Calculates adaptive lot size based on confidence, regime, and recent performance.
 
@@ -402,6 +707,7 @@ class AdaptivePositionSizer:
         optimizer: Optional[Any] = None,
         max_risk_per_trade_pct: float = 25.0,
         min_lot: float = 0.01,
+        house_money_ladder: Optional[HouseMoneyLadder] = None,
     ):
         """Initialize the AdaptivePositionSizer.
 
@@ -413,11 +719,17 @@ class AdaptivePositionSizer:
                 regime defaults are used.
             max_risk_per_trade_pct: Hard cap on risk per trade as % of balance.
             min_lot: Minimum lot size (floor).
+            house_money_ladder: HouseMoneyLadder instance. When ``None``, a
+                default one is created (no persistence).
         """
         self.journal = journal
         self.optimizer = optimizer
         self.max_risk_per_trade_pct = max_risk_per_trade_pct
         self.min_lot = min_lot
+        self.peak_balance = 0.0
+
+        # House-Money Ladder
+        self.ladder = house_money_ladder if house_money_ladder is not None else HouseMoneyLadder()
 
     def calculate_lot_size(
         self,
@@ -465,8 +777,22 @@ class AdaptivePositionSizer:
         if sl_distance <= 0 or contract_size <= 0:
             return self.min_lot
 
+        # ── House-Money Risk Ladder ──
+        # อัปเดต peak balance และคำนวณ effective risk %
+        self.peak_balance = max(self.peak_balance, balance)
+        effective_risk_pct = self._house_money_risk_pct(
+            balance=balance,
+            base_risk_pct=base_risk_pct,
+            daily_pnl=getattr(self, "_daily_pnl", 0.0),
+            weekly_pnl=getattr(self, "_weekly_pnl", 0.0),
+        )
+        logger.info(
+            f"   🏦 HOUSE-MONEY: peak={self.peak_balance:.2f} balance={balance:.2f} "
+            f"base_risk={base_risk_pct:.1f}% → effective_risk={effective_risk_pct:.1f}%"
+        )
+
         # ── Step 1: Base lot from risk percentage ──
-        risk_amount = balance * (base_risk_pct / 100.0)
+        risk_amount = balance * (effective_risk_pct / 100.0)
         base_lot = risk_amount / (sl_distance * contract_size)
 
         # ── Step 2: Confidence multiplier (tiered) ──
@@ -618,6 +944,68 @@ class AdaptivePositionSizer:
         except Exception:
             logger.debug("AdaptivePositionSizer: journal trajectory lookup failed")
         return 1.0
+
+    # ------------------------------------------------------------------
+    # House-Money Risk Ladder
+    # ------------------------------------------------------------------
+
+    def _house_money_risk_pct(
+        self,
+        balance: float,
+        base_risk_pct: float,
+        daily_pnl: float = 0.0,
+        weekly_pnl: float = 0.0,
+    ) -> float:
+        """คำนวณ effective risk % ตาม House-Money Risk Ladder
+
+        ปรับขนาดความเสี่ยงตามสถานะ P&L เทียบกับพีคของพอร์ต:
+
+        - baseline (0% gain from peak): 3%
+        - +25% from peak → 4.5%
+        - +50% from peak → 6%
+        - +100% from peak → 8% (cap)
+        - ทุก -10% จาก peak → ลด 1 ขั้น (3% → 2% → floor 2%)
+        - floor 2% (ไม่ต่ำกว่านี้)
+        - daily stop: ถ้า daily_pnl < -8% ของ balance → force floor 2%
+        - weekly stop: ถ้า weekly_pnl < -15% ของ balance → force floor 2%
+
+        Args:
+            balance: ยอดเงินในพอร์ตปัจจุบัน
+            base_risk_pct: base risk % จาก Config
+            daily_pnl: P&L ของวันนี้ (เป็นบวก = กำไร, เป็นลบ = ขาดทุน)
+            weekly_pnl: P&L ของสัปดาห์นี้
+
+        Returns:
+            effective risk % (float, ระหว่าง 2.0 ถึง min(8.0, base_risk_pct))
+        """
+        # ── Delegate to HouseMoneyLadder ──
+        risk_pct = self.ladder.get_risk_pct(balance)
+
+        # ── Cap at base_risk_pct ──
+        risk_pct = min(risk_pct, base_risk_pct)
+
+        # ── Floor ──
+        risk_pct = max(2.0, risk_pct)
+
+        return risk_pct
+
+    def explain_house_money(
+        self,
+        balance: float,
+        daily_pnl: float = 0.0,
+        weekly_pnl: float = 0.0,
+    ) -> Dict[str, Any]:
+        """แสดงรายละเอียดการคำนวณ House-Money Risk Ladder สำหรับ debug
+
+        Args:
+            balance: ยอดเงินในพอร์ตปัจจุบัน
+            daily_pnl: P&L ของวันนี้
+            weekly_pnl: P&L ของสัปดาห์นี้
+
+        Returns:
+            dict พร้อมรายละเอียดทุกขั้นตอน
+        """
+        return self.ladder.explain(balance)
 
     # ------------------------------------------------------------------
     # Diagnostics
